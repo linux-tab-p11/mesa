@@ -760,7 +760,11 @@ tu_get_features(struct tu_physical_device *pdevice,
    features->extendedDynamicState3AlphaToCoverageEnable = true;
    features->extendedDynamicState3AlphaToOneEnable = true;
    features->extendedDynamicState3DepthClipNegativeOneToOne = true;
-   features->extendedDynamicState3RasterizationStream = !pdevice->info->props.is_a702;
+   /* Selecting the rasterization stream needs more than one stream, and
+    * Vulkan then requires geometryStreams too (a702, a6xx gen1 low)
+    */
+   features->extendedDynamicState3RasterizationStream =
+      pdevice->info->props.num_xfb_streams > 1;
    features->extendedDynamicState3ConservativeRasterizationMode =
       pdevice->vk.supported_extensions.EXT_conservative_rasterization;
    features->extendedDynamicState3ExtraPrimitiveOverestimationSize =
