@@ -1734,7 +1734,18 @@ tu_physical_device_init(struct tu_physical_device *device,
       !device->has_raytracing;
    const char *rt_suffix = raytracing_disabled ? " (raytracing disabled)" : "";
 
-   if (strncmp(fd_name, "FD", 2) == 0) {
+   /* Some apps keep lists of known-bad Adreno drivers keyed on the
+    * proprietary driver's "Adreno (TM) NNN" name (e.g. Flutter's Impeller
+    * falls back to GLES on Adreno 6xx). Allow overriding the name so that
+    * turnip is not mistaken for the blob.
+    */
+   const char *name_override = os_get_option("TU_DEVICE_NAME");
+
+   if (name_override && name_override[0]) {
+      device->name = vk_asprintf(&instance->vk.alloc,
+                                 VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE,
+                                 "%s", name_override);
+   } else if (strncmp(fd_name, "FD", 2) == 0) {
       device->name = vk_asprintf(&instance->vk.alloc,
                                  VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE,
                                  "Turnip Adreno (TM) %s%s", &fd_name[2],
