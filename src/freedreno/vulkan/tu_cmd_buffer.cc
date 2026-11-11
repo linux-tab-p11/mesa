@@ -1383,6 +1383,55 @@ tu_vsc_config(struct tu_cmd_buffer *cmd, const struct tu_tiling_config *tiling)
 }
 
 static bool
+tu_vsc_banded(const struct tu_vsc_config *vsc)
+{
+   return vsc->band_count > 1;
+}
+
+/* Set up the pipes of one band of a banded render pass: the layout of
+ * tu_vsc_config covers band_height tile rows, the pipes of the band are
+ * shifted to its absolute rows (and the last band may be shorter).
+ */
+static void
+tu_vsc_band_setup(struct tu_cmd_buffer *cmd, const struct tu_vsc_config *vsc,
+                  uint32_t band)
+{
+   const uint32_t num_vsc_pipes =
+      cmd->device->physical_device->info->num_vsc_pipes;
+   auto *b = &cmd->state.vsc_band;
+
+   assert(band < vsc->band_count);
+   b->y0 = band * vsc->band_height;
+   b->rows = MIN2(vsc->band_height, vsc->tile_count.height - b->y0);
+   b->pipe_count.width = vsc->pipe_count.width;
+   b->pipe_count.height = DIV_ROUND_UP(b->rows, vsc->pipe0.height);
+   assert(b->pipe_count.width * b->pipe_count.height <= num_vsc_pipes);
+
+   memset(b->pipe_config, 0, sizeof(b->pipe_config));
+   memset(b->pipe_sizes, 0, sizeof(b->pipe_sizes));
+
+   for (uint32_t py = 0; py < b->pipe_count.height; py++) {
+      for (uint32_t px = 0; px < b->pipe_count.width; px++) {
+         const uint32_t pipe_x = vsc->pipe0.width * px;
+         const uint32_t pipe_y = vsc->pipe0.height * py;
+         const uint32_t pipe_w = (px == b->pipe_count.width - 1)
+            ? (vsc->tile_count.width - 1) % vsc->pipe0.width + 1
+            : vsc->pipe0.width;
+         const uint32_t pipe_h = (py == b->pipe_count.height - 1)
+            ? (b->rows - 1) % vsc->pipe0.height + 1
+            : vsc->pipe0.height;
+         const uint32_t n = b->pipe_count.width * py + px;
+
+         b->pipe_config[n] = A6XX_VSC_PIPE_CONFIG_REG_X(pipe_x) |
+                             A6XX_VSC_PIPE_CONFIG_REG_Y(b->y0 + pipe_y) |
+                             A6XX_VSC_PIPE_CONFIG_REG_W(pipe_w) |
+                             A6XX_VSC_PIPE_CONFIG_REG_H(pipe_h);
+         b->pipe_sizes[n] = CP_SET_BIN_DATA5_0_VSC_SIZE(pipe_w * pipe_h);
+      }
+   }
+}
+
+static bool
 use_hw_binning(struct tu_cmd_buffer *cmd)
 {
    struct tu_framebuffer *fb = cmd->state.framebuffer;
@@ -1473,6 +1522,18 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
        !vsc->binning_possible) {
       cmd->state.rp.force_render_mode_reason =
          "QUERY_TYPE_PRIMITIVES_GENERATED is incompatible with non-hw binning GMEM rendering";
+      return true;
+   }
+
+   /* With bins in bands, the binning pass runs once per band: XFB and
+    * primitives generated queries would be counted more than once.
+    */
+   if (tu_vsc_banded(vsc) &&
+       (cmd->state.rp.xfb_used ||
+        cmd->state.rp.has_prim_generated_query_in_rp ||
+        cmd->state.prim_generated_query_running_before_rp)) {
+      cmd->state.rp.force_render_mode_reason =
+         "XFB or primitives generated query with bins in bands";
       return true;
    }
 
@@ -1696,7 +1757,9 @@ tu6_emit_tile_select(struct tu_cmd_buffer *cmd,
 
       tu_cs_emit_pkt7(cs, CP_SET_BIN_DATA5_OFFSET, abs_mask ? 5 : 4);
       /* A702 also sets BIT(0) but that hangchecks */
-      tu_cs_emit(cs, vsc->pipe_sizes[tile->pipe] |
+      const uint32_t *pipe_sizes = tu_vsc_banded(vsc) ?
+         cmd->state.vsc_band.pipe_sizes : vsc->pipe_sizes;
+      tu_cs_emit(cs, pipe_sizes[tile->pipe] |
                      CP_SET_BIN_DATA5_0_VSC_N(slot) |
                      CP_SET_BIN_DATA5_0_VSC_MASK(tile->slot_mask >> slot) |
                      COND(abs_mask, CP_SET_BIN_DATA5_0_ABS_MASK(ABS_MASK)));
@@ -2630,12 +2693,18 @@ update_vsc_pipe(struct tu_cmd_buffer *cmd,
                    VSC_BIN_SIZE(CHIP, .binw = tiling->tile0.width,
                                      .binh = tiling->tile0.height));
 
+   const bool banded = tu_vsc_banded(vsc);
+
+   /* With bands: the bin count of the band, the pipes with absolute rows. */
    tu_cs_emit_regs(cs,
                    A6XX_VSC_EXPANDED_BIN_CNTL(.nx = vsc->tile_count.width,
-                                              .ny = vsc->tile_count.height));
+                                              .ny = banded ?
+                                                 cmd->state.vsc_band.rows :
+                                                 vsc->tile_count.height));
 
    tu_cs_emit_pkt4(cs, REG_A6XX_VSC_PIPE_CONFIG_REG(0), num_vsc_pipes);
-   tu_cs_emit_array(cs, vsc->pipe_config, num_vsc_pipes);
+   tu_cs_emit_array(cs, banded ? cmd->state.vsc_band.pipe_config :
+                                 vsc->pipe_config, num_vsc_pipes);
 
    tu_cs_emit_regs(cs,
                    A6XX_VSC_PIPE_DATA_PRIM_STRIDE(cmd->vsc_prim_strm_pitch),
@@ -2654,8 +2723,9 @@ emit_vsc_overflow_test(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
    const struct tu_tiling_config *tiling = cmd->state.tiling;
    const struct tu_vsc_config *vsc = tu_vsc_config(cmd, tiling);
-   const uint32_t used_pipe_count =
-      vsc->pipe_count.width * vsc->pipe_count.height;
+   const VkExtent2D pipe_count = tu_vsc_banded(vsc) ?
+      cmd->state.vsc_band.pipe_count : vsc->pipe_count;
+   const uint32_t used_pipe_count = pipe_count.width * pipe_count.height;
 
    for (int i = 0; i < used_pipe_count; i++) {
       cs->cond_write(tu_gpuva(global_iova(cmd, vsc_draw_overflow)),
@@ -3678,13 +3748,16 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 
       tu6_emit_binning_pass<CHIP>(cmd, cs, fdm_offsets, use_cb, rp_ctx);
 
+
       /* Enable early return from CP_INDIRECT_BUFFER once the visibility stream
        * is done.  We don't enable this if there are stores in a non-final
        * subpass, because it's more important to be able to share gmem space
        * between attachments by storing early, than it is to do IB2 skipping
        * (which has an effect we struggle to even measure).
+       * With bins in bands it is not enabled either: it has not been tested
+       * together with the visibility pass of each band.
        */
-      if (pass->allow_ib2_skipping) {
+      if (pass->allow_ib2_skipping && !tu_vsc_banded(vsc)) {
          tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
          tu_cs_emit(cs, 0x1);
          tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_LOCAL, 1);
@@ -3695,7 +3768,9 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
          /* Mark all tiles as visible for tu6_emit_cond_for_load_stores(), since
           * the actual binner didn't run.
           */
-         int pipe_count = vsc->pipe_count.width * vsc->pipe_count.height;
+         const VkExtent2D pipes = tu_vsc_banded(vsc) ?
+            cmd->state.vsc_band.pipe_count : vsc->pipe_count;
+         int pipe_count = pipes.width * pipes.height;
          tu_cs_emit_pkt4(cs, REG_A6XX_VSC_CHANNEL_VISIBILITY(0), pipe_count);
          for (int i = 0; i < pipe_count; i++)
             tu_cs_emit(cs, ~0);
@@ -3780,6 +3855,71 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
       tu_trace_start_render_pass(cmd);
 
    cmd->device->autotune->begin_renderpass(cmd, cs, rp_ctx);
+
+   tu_cs_sanity_check(cs);
+}
+
+/* Visibility pass of the next band of a banded render pass (the first band
+ * is binned in tu6_tile_render_begin): same sequence as there, with the pipes
+ * of cmd->state.vsc_band.
+ */
+template <chip CHIP>
+static void
+tu6_emit_band_binning(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   struct tu_physical_device *phys_dev = cmd->device->physical_device;
+   const struct tu_tiling_config *tiling = cmd->state.tiling;
+   assert(CHIP == A6XX);
+
+   tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+   tu_cs_emit(cs, 0x0);
+
+   /* The draw states are still the ones of the last draw of the previous
+    * tile. Disable them all before the visibility pass: without this the
+    * tiles of the band are drawn with wrong state (seen with
+    * dEQP-VK.renderpasses.*.subpass_dependencies.implicit_dependencies and
+    * TU_DEBUG=forcebin,bandtest,gmem), probably because the CP does not
+    * reload the groups that draw_cs sets again with the same address.
+    */
+   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
+   tu_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(0) |
+                  CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS |
+                  CP_SET_DRAW_STATE__0_GROUP_ID(0));
+   tu_cs_emit(cs, CP_SET_DRAW_STATE__1_ADDR_LO(0));
+   tu_cs_emit(cs, CP_SET_DRAW_STATE__2_ADDR_HI(0));
+
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      tu_cs_set_writeable(cs, true);
+
+   tu_emit_vsc<CHIP>(cmd, cs);
+
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      tu_cs_set_writeable(cs, false);
+
+   tu6_emit_bin_size<CHIP>(cs, tiling->tile0.width, tiling->tile0.height,
+                           {
+                              .render_mode = BINNING_PASS,
+                              .buffers_location = BUFFERS_IN_GMEM,
+                              .lrz_feedback_zmode_mask =
+                                 phys_dev->info->props.has_lrz_feedback
+                                    ? LRZ_FEEDBACK_EARLY_Z_LATE_Z
+                                    : LRZ_FEEDBACK_NONE
+                           });
+
+   tu6_emit_render_cntl<CHIP>(cmd, cmd->state.subpass, cs, true);
+
+   /* The autotune times the binning pass of the first band only */
+   tu6_emit_binning_pass<CHIP>(cmd, cs, NULL, false, NULL);
+
+
+
+   /* Upload the visibility of the band, restored on skipsaverestore
+    * preemption.
+    */
+   tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
+   tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
+                  CP_REG_TO_MEM_0_CNT(32));
+   tu_cs_emit_qw(cs, global_iova(cmd, vsc_state));
 
    tu_cs_sanity_check(cs);
 }
@@ -4048,6 +4188,11 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
    tu6_emit_tile_store_cs<CHIP>(cmd, &cmd->tile_store_cs);
    tu_cs_end(&cmd->tile_store_cs);
 
+   const bool banded = tu_vsc_banded(vsc);
+   assert(!banded || (!has_fdm && CHIP == A6XX));
+   if (banded)
+      tu_vsc_band_setup(cmd, vsc, vsc->band_count - 1); /* bottom band first */
+
    tu6_tile_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx, fdm_offsets);
 
 #ifdef HAVE_PERFETTO
@@ -4058,60 +4203,85 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
       tu_bin_layout_data_create(cmd, views, fdm_offsets, tile_count);
 #endif
 
-   /* Note: we reverse the order of walking the pipes and tiles on every
-    * other row, to improve texture cache locality compared to raster order.
+   /* Without bands there is one band covering all the tiles. With bands,
+    * the first one was binned in tu6_tile_render_begin(), the next ones are
+    * binned before their tiles.
+    *
+    * The bands go from the bottom one up: in top-down order, clear rects
+    * (vkCmdClearAttachments) crossing into the next band were missing from
+    * the tiles of the upper band
+    * (dEQP-VK.renderpasses.dynamic_rendering.*.random.* with
+    * TU_DEBUG=forcebin,bandtest,gmem). The cause is not understood.
     */
-   for (uint32_t py = 0; py < vsc->pipe_count.height; py++) {
-      uint32_t pipe_row = py * vsc->pipe_count.width;
-      for (uint32_t pipe_row_i = 0; pipe_row_i < vsc->pipe_count.width; pipe_row_i++) {
-         uint32_t px;
-         if (py & 1)
-            px = vsc->pipe_count.width - 1 - pipe_row_i;
-         else
-            px = pipe_row_i;
-         uint32_t pipe = pipe_row + px;
-         uint32_t tx1 = px * vsc->pipe0.width;
-         uint32_t ty1 = py * vsc->pipe0.height;
-         uint32_t tx2 = MIN2(tx1 + vsc->pipe0.width, vsc->tile_count.width);
-         uint32_t ty2 = MIN2(ty1 + vsc->pipe0.height, vsc->tile_count.height);
+   const uint32_t band_count = banded ? vsc->band_count : 1;
+   for (uint32_t band = 0; band < band_count; band++) {
+      VkExtent2D pipe_count = vsc->pipe_count;
+      uint32_t band_y0 = 0, band_y1 = vsc->tile_count.height;
+      if (banded) {
+         if (band > 0) {
+            tu_vsc_band_setup(cmd, vsc, vsc->band_count - 1 - band);
+            tu6_emit_band_binning<CHIP>(cmd, &cmd->cs);
+         }
+         pipe_count = cmd->state.vsc_band.pipe_count;
+         band_y0 = cmd->state.vsc_band.y0;
+         band_y1 = band_y0 + cmd->state.vsc_band.rows;
+      }
 
-         uint32_t tile_row_stride = tx2 - tx1;
-         uint32_t slot_row = 0;
-         for (uint32_t ty = ty1; ty < ty2; ty++) {
-            for (uint32_t tile_row_i = 0; tile_row_i < tile_row_stride; tile_row_i++) {
-               uint32_t tx;
-               if (ty & 1)
-                  tx = tile_row_stride - 1 - tile_row_i;
-               else
-                  tx = tile_row_i;
+      /* Note: we reverse the order of walking the pipes and tiles on every
+       * other row, to improve texture cache locality compared to raster order.
+       */
+      for (uint32_t py = 0; py < pipe_count.height; py++) {
+         uint32_t pipe_row = py * pipe_count.width;
+         for (uint32_t pipe_row_i = 0; pipe_row_i < pipe_count.width; pipe_row_i++) {
+            uint32_t px;
+            if (py & 1)
+               px = pipe_count.width - 1 - pipe_row_i;
+            else
+               px = pipe_row_i;
+            uint32_t pipe = pipe_row + px;
+            uint32_t tx1 = px * vsc->pipe0.width;
+            uint32_t ty1 = band_y0 + py * vsc->pipe0.height;
+            uint32_t tx2 = MIN2(tx1 + vsc->pipe0.width, vsc->tile_count.width);
+            uint32_t ty2 = MIN2(ty1 + vsc->pipe0.height, band_y1);
 
-               struct tu_tile_config _tile = {
-                  .pos = { tx1 + tx, ty },
-                  .pipe = pipe,
-                  .slot_mask = 1u << (slot_row + tx),
-                  .sysmem_extent = { 1, 1 },
-                  .gmem_extent = { 1, 1 },
-               };
-               struct tu_tile_config *tile = &_tile;
-               if (has_fdm) {
-                  tile = &tiles[ty * vsc->tile_count.width + (tx1 + tx)];
-                  if (tile->merged_tile || !tile->visible_views)
-                     continue;
-               } else {
-                  tu_calc_bin_visibility(cmd, tile, fdm_offsets);
-                  tu_identity_frag_area(cmd, tile);
+            uint32_t tile_row_stride = tx2 - tx1;
+            uint32_t slot_row = 0;
+            for (uint32_t ty = ty1; ty < ty2; ty++) {
+               for (uint32_t tile_row_i = 0; tile_row_i < tile_row_stride; tile_row_i++) {
+                  uint32_t tx;
+                  if (ty & 1)
+                     tx = tile_row_stride - 1 - tile_row_i;
+                  else
+                     tx = tile_row_i;
+
+                  struct tu_tile_config _tile = {
+                     .pos = { tx1 + tx, ty },
+                     .pipe = pipe,
+                     .slot_mask = 1u << (slot_row + tx),
+                     .sysmem_extent = { 1, 1 },
+                     .gmem_extent = { 1, 1 },
+                  };
+                  struct tu_tile_config *tile = &_tile;
+                  if (has_fdm) {
+                     tile = &tiles[ty * vsc->tile_count.width + (tx1 + tx)];
+                     if (tile->merged_tile || !tile->visible_views)
+                        continue;
+                  } else {
+                     tu_calc_bin_visibility(cmd, tile, fdm_offsets);
+                     tu_identity_frag_area(cmd, tile);
+                  }
+
+   #ifdef HAVE_PERFETTO
+                  if (bin_layout_data) {
+                     bin_layout_data->tiles[bin_layout_data->tile_count] = *tile;
+                     bin_layout_data->tile_count++;
+                  }
+   #endif
+
+                  tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc);
                }
-
-#ifdef HAVE_PERFETTO
-               if (bin_layout_data) {
-                  bin_layout_data->tiles[bin_layout_data->tile_count] = *tile;
-                  bin_layout_data->tile_count++;
-               }
-#endif
-
-               tu6_render_tile<CHIP>(cmd, &cmd->cs, tile, fdm_offsets, rp_ctx, vsc);
+               slot_row += tile_row_stride;
             }
-            slot_row += tile_row_stride;
          }
       }
    }
