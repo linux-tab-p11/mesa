@@ -571,10 +571,26 @@ struct tu_vsc_config {
     */
    bool binning_useful;
 
+   /* On a6xx, when the tiles are too many for one visibility pass (16 pipes
+    * of at most 32 tiles), the tile rows are split in horizontal bands that
+    * are binned and rendered one after the other. The pipe layout below then
+    * covers one band of band_height tile rows (the last band may be
+    * shorter). band_count is 0 or 1 without banding.
+    */
+   uint32_t band_count;
+   uint32_t band_height;
+
    /* pipe register values */
    uint32_t pipe_config[MAX_VSC_PIPES];
    uint32_t pipe_sizes[MAX_VSC_PIPES];
 };
+
+/* Number of tile rows covered by the pipe layout of a tu_vsc_config */
+static inline uint32_t
+tu_vsc_band_rows(const struct tu_vsc_config *vsc)
+{
+   return vsc->band_count > 1 ? vsc->band_height : vsc->tile_count.height;
+}
 
 struct tu_tiling_config {
    /* size of the first tile */

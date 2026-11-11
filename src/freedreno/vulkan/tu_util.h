@@ -75,6 +75,8 @@ enum tu_debug_flags : uint64_t
    TU_DEBUG_FORCE_CONCURRENT_BINNING = BITFIELD64_BIT(36),
    TU_DEBUG_COMPUTE_ROUND_ROBIN      = BITFIELD64_BIT(37),
    TU_DEBUG_GMEM_WARMUP              = BITFIELD64_BIT(38),
+   TU_DEBUG_NO_BIN_BANDS             = BITFIELD64_BIT(39),
+   TU_DEBUG_BAND_TEST                = BITFIELD64_BIT(40),
 };
 
 struct tu_env {
