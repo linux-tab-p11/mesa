@@ -3896,6 +3896,13 @@ tu6_emit_band_binning(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
       tu_cs_set_writeable(cs, false);
 
+   /* The LRZ buffer registers are only emitted at the start of the render
+    * pass and of each tile, but the binning pass also uses LRZ: re-emit them,
+    * since a preemption after the previous tile loses them (with
+    * skipsaverestore).
+    */
+   tu_lrz_before_tile<CHIP>(cmd, cs);
+
    tu6_emit_bin_size<CHIP>(cs, tiling->tile0.width, tiling->tile0.height,
                            {
                               .render_mode = BINNING_PASS,
