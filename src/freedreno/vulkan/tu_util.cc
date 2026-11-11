@@ -57,6 +57,8 @@ static const struct debug_control tu_debug_options[] = {
    { "forcecb", TU_DEBUG_FORCE_CONCURRENT_BINNING },
    { "computeroundrobin", TU_DEBUG_COMPUTE_ROUND_ROBIN },
    { "gmem_warmup", TU_DEBUG_GMEM_WARMUP },
+   { "noband", TU_DEBUG_NO_BIN_BANDS },
+   { "bandtest", TU_DEBUG_BAND_TEST },
    { NULL, 0 }
 };
 
@@ -363,6 +365,13 @@ is_hw_binning_possible(const struct tu_vsc_config *vsc)
     * X or Y direction, so that limit does not seem to apply.
     */
    uint32_t tiles_per_pipe = vsc->pipe0.width * vsc->pipe0.height;
+
+   /* Testing: few tiles per pipe, to bin in bands even small framebuffers
+    * (with forcebin).
+    */
+   if (TU_DEBUG(BAND_TEST))
+      return tiles_per_pipe <= 1;
+
    return tiles_per_pipe <= 32;
 }
 
@@ -411,13 +420,45 @@ tu_tiling_config_divide_tile(const struct tu_device *dev,
    new_tiling->vsc.tile_count.height = DIV_ROUND_UP(fb->height, new_tile_height);
 }
 
+/* Find the smallest pipes that cover tile_count.width x rows tiles with at
+ * most max_pipe_count pipes, and whether HW binning can use them.
+ */
+static void
+tu_tiling_config_fit_pipes(struct tu_vsc_config *vsc, uint32_t rows,
+                           uint32_t max_pipe_count)
+{
+   /* start from 1 tile per pipe */
+   vsc->pipe0 = (VkExtent2D) {
+      .width = 1,
+      .height = 1,
+   };
+   vsc->pipe_count = (VkExtent2D) { vsc->tile_count.width, rows };
+
+   while (vsc->pipe_count.width * vsc->pipe_count.height > max_pipe_count) {
+      if (vsc->pipe0.width < vsc->pipe0.height) {
+         vsc->pipe0.width += 1;
+         vsc->pipe_count.width =
+            DIV_ROUND_UP(vsc->tile_count.width, vsc->pipe0.width);
+      } else {
+         vsc->pipe0.height += 1;
+         vsc->pipe_count.height = DIV_ROUND_UP(rows, vsc->pipe0.height);
+      }
+   }
+
+   vsc->binning_possible = is_hw_binning_possible(vsc);
+}
+
 static void
 tu_tiling_config_update_pipe_layout(struct tu_vsc_config *vsc,
                                     const struct tu_device *dev,
                                     bool fdm)
 {
-   const uint32_t max_pipe_count =
+   /* Testing: 2 pipes of 1 tile, to bin in bands even small framebuffers */
+   const uint32_t max_pipe_count = TU_DEBUG(BAND_TEST) ? 2 :
       dev->physical_device->info->num_vsc_pipes;
+
+   vsc->band_count = 1;
+   vsc->band_height = vsc->tile_count.height;
 
    /* If there is a fragment density map and bin merging is enabled, we will
     * likely be able to merge some bins. Bins can only be merged if they are
@@ -438,26 +479,28 @@ tu_tiling_config_update_pipe_layout(struct tu_vsc_config *vsc,
       return;
    }
 
-   /* start from 1 tile per pipe */
-   vsc->pipe0 = (VkExtent2D) {
-      .width = 1,
-      .height = 1,
-   };
-   vsc->pipe_count = vsc->tile_count;
+   tu_tiling_config_fit_pipes(vsc, vsc->tile_count.height, max_pipe_count);
 
-   while (vsc->pipe_count.width * vsc->pipe_count.height > max_pipe_count) {
-      if (vsc->pipe0.width < vsc->pipe0.height) {
-         vsc->pipe0.width += 1;
-         vsc->pipe_count.width =
-            DIV_ROUND_UP(vsc->tile_count.width, vsc->pipe0.width);
-      } else {
-         vsc->pipe0.height += 1;
-         vsc->pipe_count.height =
-            DIV_ROUND_UP(vsc->tile_count.height, vsc->pipe0.height);
+   /* Too many tiles for one visibility pass: on a6xx bin the tile rows in
+    * horizontal bands, each with its own visibility pass (e.g. 2 bands of
+    * 19x16 bins of 64x64 for 1200x2000 MSAA4).
+    */
+   if (!vsc->binning_possible && !fdm &&
+       dev->physical_device->info->chip == A6XX &&
+       !TU_DEBUG(NO_BIN_BANDS)) {
+      for (uint32_t bands = 2; bands <= 8; bands++) {
+         uint32_t rows = DIV_ROUND_UP(vsc->tile_count.height, bands);
+         tu_tiling_config_fit_pipes(vsc, rows, max_pipe_count);
+         if (vsc->binning_possible) {
+            vsc->band_height = rows;
+            vsc->band_count = DIV_ROUND_UP(vsc->tile_count.height, rows);
+            return;
+         }
       }
-   }
 
-   vsc->binning_possible = is_hw_binning_possible(vsc);
+      /* No luck: back to the unbanded layout (no HW binning) */
+      tu_tiling_config_fit_pipes(vsc, vsc->tile_count.height, max_pipe_count);
+   }
 }
 
 static void
@@ -470,7 +513,7 @@ tu_tiling_config_update_pipes(struct tu_vsc_config *vsc,
       vsc->pipe_count.width * vsc->pipe_count.height;
    const VkExtent2D last_pipe = {
       .width = (vsc->tile_count.width - 1) % vsc->pipe0.width + 1,
-      .height = (vsc->tile_count.height - 1) % vsc->pipe0.height + 1,
+      .height = (tu_vsc_band_rows(vsc) - 1) % vsc->pipe0.height + 1,
    };
 
    if (!vsc->binning_possible)

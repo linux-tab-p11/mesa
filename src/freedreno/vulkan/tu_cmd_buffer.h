@@ -581,6 +581,17 @@ struct tu_cmd_state
    const struct tu_subpass *subpass;
    struct tu_framebuffer *framebuffer;
    const struct tu_tiling_config *tiling;
+
+   /* Band being binned and rendered when the tile rows are split in bands
+    * (see tu_vsc_config::band_count): pipe registers with absolute rows.
+    */
+   struct {
+      uint32_t y0, rows;
+      VkExtent2D pipe_count;
+      uint32_t pipe_config[MAX_VSC_PIPES];
+      uint32_t pipe_sizes[MAX_VSC_PIPES];
+   } vsc_band;
+
    VkRect2D render_areas[MAX_VIEWS];
    bool per_layer_render_area;
 
