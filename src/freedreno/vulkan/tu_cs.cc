@@ -267,6 +267,9 @@ tu_cs_add_entries(struct tu_cs *cs, struct tu_cs *target)
    if (!tu_cs_is_empty(cs))
       tu_cs_add_entry(cs);
 
+   /* the added entries may set draw states */
+   cs->draw_state_known = 0;
+
    for (unsigned i = 0; i < target->entry_count; i++) {
       result = tu_cs_reserve_entry(cs);
       if (result != VK_SUCCESS)
@@ -286,6 +289,7 @@ tu_cs_begin(struct tu_cs *cs)
 {
    assert(cs->mode != TU_CS_MODE_SUB_STREAM);
    assert(tu_cs_is_empty(cs) || cs->status != VK_SUCCESS);
+   cs->draw_state_known = 0;
 }
 
 /**
@@ -538,6 +542,7 @@ void
 tu_cs_reset(struct tu_cs *cs)
 {
    cs->status = VK_SUCCESS;
+   cs->draw_state_known = 0;
 
    if (cs->mode == TU_CS_MODE_EXTERNAL) {
       assert(!cs->read_only.bo_count && !cs->read_write.bo_count &&

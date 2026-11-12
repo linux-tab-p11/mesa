@@ -2264,6 +2264,7 @@ tu_autotune::emit_reset_rp_hash_draw_state(struct tu_cmd_buffer *cmd, struct tu_
    tu_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(reset_rp_hash_draw_state.size) | CP_SET_DRAW_STATE__0_SYSMEM |
                      CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_INPUT_ATTACHMENTS_SYSMEM));
    tu_cs_emit_qw(cs, reset_rp_hash_draw_state.iova);
+   cs->draw_state_known &= ~BITFIELD_BIT(TU_DRAW_STATE_INPUT_ATTACHMENTS_SYSMEM);
 }
 
 bool

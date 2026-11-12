@@ -1207,8 +1207,9 @@ tu6_apply_depth_bounds_workaround(struct tu_device *device,
                      A6XX_RB_DEPTH_CNTL_ZFUNC(FUNC_ALWAYS);
 }
 
-void
-tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
+static uint32_t
+tu_draw_state_header(const struct tu_cs *cs, uint32_t id,
+                     struct tu_draw_state state)
 {
    uint32_t enable_mask;
    switch (id) {
@@ -1303,11 +1304,82 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
        state.writeable)
       enable_mask |= CP_SET_DRAW_STATE__0_DIRTY;
 
-   tu_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(state.size) |
-                  enable_mask |
-                  CP_SET_DRAW_STATE__0_GROUP_ID(id) |
-                  COND(!state.size || !state.iova, CP_SET_DRAW_STATE__0_DISABLE));
+   return CP_SET_DRAW_STATE__0_COUNT(state.size) |
+          enable_mask |
+          CP_SET_DRAW_STATE__0_GROUP_ID(id) |
+          COND(!state.size || !state.iova, CP_SET_DRAW_STATE__0_DISABLE);
+}
+
+/* The address of a disabled group does not matter (and may change at every
+ * draw, e.g. for a state emitted empty), compare them as equal.
+ */
+static uint64_t
+tu_draw_state_cmp_iova(uint32_t hdr, uint64_t iova)
+{
+   return (hdr & CP_SET_DRAW_STATE__0_DISABLE) ? 0 : iova;
+}
+
+void
+tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
+{
+   const uint32_t hdr = tu_draw_state_header(cs, id, state);
+
+   tu_cs_emit(cs, hdr);
    tu_cs_emit_qw(cs, state.iova);
+
+   /* Remember the entry, unless it may not be executed (conditional
+    * execution) and so does not tell the state of the CP afterwards.
+    */
+   if (cs->cond_stack_depth == 0) {
+      cs->draw_state_known |= BITFIELD_BIT(id);
+      cs->draw_state_hdr[id] = hdr;
+      cs->draw_state_iova[id] = tu_draw_state_cmp_iova(hdr, state.iova);
+   } else {
+      cs->draw_state_known &= ~BITFIELD_BIT(id);
+   }
+}
+
+void
+tu_draw_state_batch_add(struct tu_draw_state_batch *batch, uint32_t id,
+                        struct tu_draw_state state)
+{
+   assert(batch->count < ARRAY_SIZE(batch->ids));
+   batch->ids[batch->count] = id;
+   batch->states[batch->count] = state;
+   batch->count++;
+}
+
+/* Emit the groups of the batch in one CP_SET_DRAW_STATE, but those that the
+ * CS already set to the same value: the CP would skip them anyway, but it
+ * still has to read them, for every draw and in every tile with GMEM
+ * rendering. DIRTY groups are always emitted, since setting them again
+ * makes the CP execute them again.
+ */
+void
+tu_draw_state_batch_emit(struct tu_cs *cs, struct tu_draw_state_batch *batch)
+{
+   uint32_t emit_mask = 0;
+
+   for (uint32_t i = 0; i < batch->count; i++) {
+      const uint32_t id = batch->ids[i];
+      const uint32_t hdr = tu_draw_state_header(cs, id, batch->states[i]);
+      if (cs->cond_stack_depth == 0 &&
+          !(hdr & CP_SET_DRAW_STATE__0_DIRTY) &&
+          (cs->draw_state_known & BITFIELD_BIT(id)) &&
+          cs->draw_state_hdr[id] == hdr &&
+          cs->draw_state_iova[id] ==
+             tu_draw_state_cmp_iova(hdr, batch->states[i].iova))
+         continue;
+      emit_mask |= BITFIELD_BIT(i);
+   }
+
+   if (emit_mask) {
+      tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * util_bitcount(emit_mask));
+      u_foreach_bit (i, emit_mask)
+         tu_cs_emit_draw_state(cs, batch->ids[i], batch->states[i]);
+   }
+
+   batch->count = 0;
 }
 
 template <chip CHIP>
@@ -2226,6 +2298,7 @@ tu_disable_draw_states(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
                      CP_SET_DRAW_STATE__0_GROUP_ID(0));
    tu_cs_emit(cs, CP_SET_DRAW_STATE__1_ADDR_LO(0));
    tu_cs_emit(cs, CP_SET_DRAW_STATE__2_ADDR_HI(0));
+   cs->draw_state_known = 0;
 
    cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
 }
@@ -2869,6 +2942,7 @@ tu6_emit_binning_pass(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
                   CP_SET_DRAW_STATE__0_GROUP_ID(TU_DRAW_STATE_CONST));
    tu_cs_emit(cs, CP_SET_DRAW_STATE__1_ADDR_LO(0));
    tu_cs_emit(cs, CP_SET_DRAW_STATE__2_ADDR_HI(0));
+   cs->draw_state_known &= ~BITFIELD_BIT(TU_DRAW_STATE_CONST);
 
    if (cmd->fdm_bin_patchpoints.size != 0) {
       /* TU_DYNAMIC_STATE_RAST has CP_COND_REG_EXEC_0_BINNING when pipeline supports FDM */
@@ -3887,6 +3961,7 @@ tu6_emit_band_binning(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
                   CP_SET_DRAW_STATE__0_GROUP_ID(0));
    tu_cs_emit(cs, CP_SET_DRAW_STATE__1_ADDR_LO(0));
    tu_cs_emit(cs, CP_SET_DRAW_STATE__2_ADDR_HI(0));
+   cs->draw_state_known = 0;
 
    if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
       tu_cs_set_writeable(cs, true);
@@ -5876,21 +5951,23 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
     */
    if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
       struct tu_cs *cs = &cmd->draw_cs;
+      struct tu_draw_state_batch batch = {};
 
-      tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (10 + util_bitcount(set_state_mask)));
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS, pipeline->program.vs_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_HS, pipeline->program.hs_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DS, pipeline->program.ds_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS, pipeline->program.gs_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS_BINNING, pipeline->program.gs_binning_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS, pipeline->program.fs_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
+      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
+      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_VS, pipeline->program.vs_state);
+      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);
+      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_HS, pipeline->program.hs_state);
+      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_DS, pipeline->program.ds_state);
+      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_GS, pipeline->program.gs_state);
+      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_GS_BINNING, pipeline->program.gs_binning_state);
+      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_FS, pipeline->program.fs_state);
+      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
+      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
 
       u_foreach_bit(i, set_state_mask)
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
+         tu_draw_state_batch_add(&batch, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
+
+      tu_draw_state_batch_emit(cs, &batch);
    }
 
    cmd->state.pipeline_draw_states = set_state_mask;
@@ -9054,37 +9131,29 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       }
    } else {
       /* emit draw states that were just updated */
-      uint32_t draw_state_count =
-         util_bitcount(dynamic_draw_state_dirty) +
-         ((dirty & TU_CMD_DIRTY_SHADER_CONSTS) ? 1 : 0) +
-         ((dirty & TU_CMD_DIRTY_DESC_SETS) ? 1 : 0) +
-         ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
-         ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) +
-         (dirty_fs_params ? 1 : 0) +
-         (dirty_lrz ? 1 : 0);
-
-      if (draw_state_count > 0)
-         tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * draw_state_count);
+      struct tu_draw_state_batch batch = {};
 
       if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, cmd->state.shader_const);
+         tu_draw_state_batch_add(&batch, TU_DRAW_STATE_CONST, cmd->state.shader_const);
       if (dirty & TU_CMD_DIRTY_DESC_SETS) {
          /* tu6_emit_descriptor_sets emitted the cmd->state.desc_sets draw state. */
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS_LOAD, cmd->state.load_state);
+         tu_draw_state_batch_add(&batch, TU_DRAW_STATE_DESC_SETS_LOAD, cmd->state.load_state);
       }
       if (dirty & TU_CMD_DIRTY_VERTEX_BUFFERS)
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, cmd->state.vertex_buffers);
+         tu_draw_state_batch_add(&batch, TU_DRAW_STATE_VB, cmd->state.vertex_buffers);
       u_foreach_bit (i, dynamic_draw_state_dirty) {
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i,
-                               cmd->state.dynamic_state[i]);
+         tu_draw_state_batch_add(&batch, TU_DRAW_STATE_DYNAMIC + i,
+                                 cmd->state.dynamic_state[i]);
       }
       if (dirty & TU_CMD_DIRTY_VS_PARAMS)
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, cmd->state.vs_params);
+         tu_draw_state_batch_add(&batch, TU_DRAW_STATE_VS_PARAMS, cmd->state.vs_params);
       if (dirty_fs_params)
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS_PARAMS, cmd->state.fs_params);
+         tu_draw_state_batch_add(&batch, TU_DRAW_STATE_FS_PARAMS, cmd->state.fs_params);
       if (dirty_lrz) {
-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE, cmd->state.lrz_and_depth_plane_state);
+         tu_draw_state_batch_add(&batch, TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE, cmd->state.lrz_and_depth_plane_state);
       }
+
+      tu_draw_state_batch_emit(cs, &batch);
    }
 
    tu_cs_sanity_check(cs);
