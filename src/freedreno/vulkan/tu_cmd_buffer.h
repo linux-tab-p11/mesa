@@ -945,6 +945,20 @@ void tu6_apply_depth_bounds_workaround(struct tu_device *device,
 void
 tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state);
 
+/* Draw states to set together, see tu_draw_state_batch_emit(). */
+struct tu_draw_state_batch {
+   uint32_t count;
+   uint8_t ids[TU_DRAW_STATE_COUNT];
+   struct tu_draw_state states[TU_DRAW_STATE_COUNT];
+};
+
+void
+tu_draw_state_batch_add(struct tu_draw_state_batch *batch, uint32_t id,
+                        struct tu_draw_state state);
+
+void
+tu_draw_state_batch_emit(struct tu_cs *cs, struct tu_draw_state_batch *batch);
+
 bool tu_enable_fdm_offset(struct tu_cmd_buffer *cmd);
 
 typedef void (*tu_fdm_bin_apply_t)(struct tu_cmd_buffer *cmd,
