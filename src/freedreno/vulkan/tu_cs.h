@@ -137,6 +137,16 @@ struct tu_cs
 
    uint32_t breadcrumb_emit_after;
 
+   /* The last CP_SET_DRAW_STATE entry (header dword and address) emitted with
+    * tu_cs_emit_draw_state() for each group, for the groups in
+    * draw_state_known: lets tu_draw_state_batch_emit() skip groups that would
+    * be set again to the same value. Cleared whenever the state of the CP may
+    * have been changed in other ways (IB calls, added entries, resets).
+    */
+   uint32_t draw_state_known;
+   uint32_t draw_state_hdr[32];
+   uint64_t draw_state_iova[32];
+
    tu_pkt *pkt;
 
    /*
@@ -378,6 +388,7 @@ tu_cs_discard_entries(struct tu_cs *cs)
 {
    assert(cs->mode == TU_CS_MODE_GROW);
    cs->entry_count = 0;
+   cs->draw_state_known = 0;
 }
 
 /**
@@ -531,6 +542,9 @@ tu_cs_emit_ib(struct tu_cs *cs, const struct tu_cs_entry *entry)
    tu_cs_emit_pkt7(cs, CP_INDIRECT_BUFFER, 3);
    tu_cs_emit_qw(cs, entry->bo->iova + entry->offset);
    tu_cs_emit(cs, entry->size / sizeof(uint32_t));
+
+   /* the IB may set draw states */
+   cs->draw_state_known = 0;
 }
 
 /* for compute which isn't using SET_DRAW_STATE */
