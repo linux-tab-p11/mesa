@@ -286,11 +286,8 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
    if (!pass->gmem_pixels[gmem_layout])
       return;
 
-   uint32_t best_tile_count = ~0;
-   VkExtent2D tile_count;
-   VkExtent2D tile_size;
    /* There aren't that many different tile widths possible, so just walk all
-    * of them finding which produces the lowest number of bins.
+    * of them.
     */
    const uint32_t max_tile_width =
       MIN3(dev->physical_device->info->tile_max_w,
@@ -298,12 +295,38 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
    const uint32_t max_tile_height =
       MIN3(dev->physical_device->info->tile_max_h,
            align(fb->height, tile_align_h), fb->max_tile_h_constraint);
-   for (tile_size.width = tile_align_w; tile_size.width <= max_tile_width;
-        tile_size.width += tile_align_w) {
-      tile_size.height = pass->gmem_pixels[gmem_layout] / (tile_size.width * layers);
-      tile_size.height = MIN2(tile_size.height, max_tile_height);
-      tile_size.height = ROUND_DOWN_TO(tile_size.height, tile_align_h);
-      if (!tile_size.height)
+
+   /* The biggest tiles of a given width, with their height dropped down to
+    * split them more evenly across the screen for the resulting tile count.
+    */
+   auto tile_layout = [&](uint32_t width, VkExtent2D *size,
+                          VkExtent2D *count) {
+      size->width = width;
+      size->height = pass->gmem_pixels[gmem_layout] / (width * layers);
+      size->height = MIN2(size->height, max_tile_height);
+      size->height = ROUND_DOWN_TO(size->height, tile_align_h);
+      if (!size->height)
+         return false;
+
+      count->width = DIV_ROUND_UP(fb->width, size->width);
+      count->height = DIV_ROUND_UP(fb->height, size->height);
+      size->height =
+         align(DIV_ROUND_UP(fb->height, count->height), tile_align_h);
+      return true;
+   };
+
+   /* Long side over short side, in 1/16 units. */
+   auto aspect = [](VkExtent2D size) {
+      return 16 * MAX2(size.width, size.height) /
+             MIN2(size.width, size.height);
+   };
+
+   uint32_t best_tile_count = ~0;
+   VkExtent2D tile_count;
+   VkExtent2D tile_size;
+   for (uint32_t width = tile_align_w; width <= max_tile_width;
+        width += tile_align_w) {
+      if (!tile_layout(width, &tile_size, &tile_count))
          continue;
 
       /* When using FDM, we need approximately square tiles to maintain
@@ -319,15 +342,6 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
          fdm_penalty = 1000;
       }
 
-      tile_count.width = DIV_ROUND_UP(fb->width, tile_size.width);
-      tile_count.height = DIV_ROUND_UP(fb->height, tile_size.height);
-
-      /* Drop the height of the tile down to split tiles more evenly across the
-       * screen for a given tile count.
-       */
-      tile_size.height =
-         align(DIV_ROUND_UP(fb->height, tile_count.height), tile_align_h);
-
       /* Pick the layout with the minimum number of bins (lowest CP overhead
        * and amount of cache flushing), but the most square tiles in the case
        * of a tie (likely highest cache locality).
@@ -341,6 +355,24 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
          tiling->tile0 = tile_size;
          tiling->vsc.tile_count = tile_count;
          best_tile_count = total_tiles;
+      }
+   }
+
+   /* Prefer square tiles over the minimum number of tiles when they cost
+    * at most 5% more tiles: in Saber (Flutter) drawing at 2000x1200 with
+    * MSAA4 on an A610, 64x64 tiles instead of 256x16 ones make the frames
+    * about 2% faster.
+    */
+   if (tiling->possible && !pass->has_fdm) {
+      const uint32_t max_tile_count = best_tile_count + best_tile_count / 20;
+      for (uint32_t width = tile_align_w; width <= max_tile_width;
+           width += tile_align_w) {
+         if (tile_layout(width, &tile_size, &tile_count) &&
+             tile_count.width * tile_count.height <= max_tile_count &&
+             aspect(tile_size) < aspect(tiling->tile0)) {
+            tiling->tile0 = tile_size;
+            tiling->vsc.tile_count = tile_count;
+         }
       }
    }
 
