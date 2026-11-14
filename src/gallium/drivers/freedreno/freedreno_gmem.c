@@ -495,9 +495,17 @@ gmem_key_init(struct fd_batch *batch, bool assume_zs, bool no_scis_opt)
 
    if (has_zs || assume_zs) {
       struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
-      key->zsbuf_cpp[0] = rsc->layout.cpp * pfb->samples;
+      /* The cpp of the layout of a multisampled resource already counts its
+       * samples: multiplying it again took four times the GMEM for a 4x depth
+       * buffer, and so four times the bins.  (With ms-rtt the resource has
+       * one sample, and GMEM is multisampled.)  Only for a6xx, where this
+       * was tried.
+       */
+      unsigned zs_samples = is_a6xx(screen) ? MAX2(rsc->layout.nr_samples, 1) : 1;
+
+      key->zsbuf_cpp[0] = (rsc->layout.cpp / zs_samples) * pfb->samples;
       if (rsc->stencil)
-         key->zsbuf_cpp[1] = rsc->stencil->layout.cpp * pfb->samples;
+         key->zsbuf_cpp[1] = (rsc->stencil->layout.cpp / zs_samples) * pfb->samples;
 
       /* If we clear z or s but not both, and we are using z24s8 (ie.
        * !separate_stencil) then we need to restore the other, even if
