@@ -16,6 +16,7 @@
 #include "fd6_emit.h"
 #include "fd6_resource.h"
 #include "fd6_screen.h"
+#include "fd6_gmem.h"
 
 #include "ir3/ir3_compiler.h"
 
@@ -197,6 +198,8 @@ fd6_screen_init(struct pipe_screen *pscreen)
    /* Currently only FB_READ forces GMEM path, mostly because we'd have to
     * deal with cmdstream patching otherwise..
     */
+   screen->max_bins_per_pipe = FD6_MAX_BINS_PER_PIPE;
+
    screen->gmem_reason_mask = (enum fd_gmem_reason)(
          FD_GMEM_CLEARS_DEPTH_STENCIL |
          FD_GMEM_DEPTH_ENABLED | FD_GMEM_STENCIL_ENABLED |
