@@ -12,6 +12,9 @@
 
 #include "pipe/p_context.h"
 
+/* The most bins per visibility stream pipe that hw binning works with */
+#define FD6_MAX_BINS_PER_PIPE 32
+
 template <chip CHIP>
 struct fd_ringbuffer *fd6_build_preemption_preamble(struct fd_context *ctx, bool gmem);
 

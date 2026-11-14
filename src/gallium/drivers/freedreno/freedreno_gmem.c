@@ -854,6 +854,28 @@ fd_gmem_render_tiles(struct fd_batch *batch)
 /* Determine a worst-case estimate (ie. assuming we don't eliminate an
  * unused depth/stencil) number of bins per vsc pipe.
  */
+/* The number of bins of the batch, and whether hw binning will not work
+ * with that many of them (see fd_screen::max_bins_per_pipe).
+ */
+unsigned
+fd_gmem_estimate_bins(struct fd_batch *batch, bool *unbinned)
+{
+   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+   struct fd_screen *screen = batch->ctx->screen;
+   struct fd_gmem_stateobj *gmem =
+      lookup_gmem_state(batch, !!pfb->zsbuf.texture, true);
+   unsigned nbins = gmem->nbins_x * gmem->nbins_y;
+
+   *unbinned = screen->max_bins_per_pipe &&
+               ((gmem->maxpw * gmem->maxph) > screen->max_bins_per_pipe);
+
+   fd_screen_lock(screen);
+   fd_gmem_reference(&gmem, NULL);
+   fd_screen_unlock(screen);
+
+   return nbins;
+}
+
 unsigned
 fd_gmem_estimate_bins_per_pipe(struct fd_batch *batch)
 {
