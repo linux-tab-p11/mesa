@@ -5,6 +5,7 @@
 
 #include "freedreno_autotune.h"
 #include "freedreno_batch.h"
+#include "freedreno_gmem.h"
 #include "freedreno_util.h"
 
 /**
@@ -148,6 +149,34 @@ fallback_use_bypass(struct fd_batch *batch)
    return true;
 }
 
+/* Multisampled targets on the small GMEM of the low end GPUs take hundreds
+ * or thousands of bins, and what GMEM costs grows with the draws times the
+ * bins: each bin reads the commands of the draws up to its last visible one.
+ * With too many bins for the visibility streams (a color and a depth buffer
+ * at 4x) there is no hw binning at all and each bin runs all the draws:
+ * seconds per frame with a few thousand of them.  Sysmem pays for the samples
+ * instead.  The per sample estimates below know nothing of this, so with
+ * multisampling compare the two costs, with constants measured on an a610
+ * at 2000x1200 and 4x (304 bins with hw binning, 2394 without it with a
+ * depth buffer): GMEM about 26 ns per draw and bin with hw binning and 540 ns
+ * without, sysmem about 1 ns more than GMEM per sample that the draws pass.
+ */
+#define MSAA_GMEM_NS_FIXED               8e6f
+#define MSAA_GMEM_NS_PER_DRAW_BIN        26.0f
+#define MSAA_GMEM_NS_PER_DRAW_BIN_NOBIN  540.0f
+#define MSAA_SYSMEM_NS_PER_SAMPLE        1.0f
+
+static float
+msaa_gmem_ns(struct fd_batch *batch)
+{
+   bool unbinned;
+   unsigned bins = fd_gmem_estimate_bins(batch, &unbinned);
+
+   return MSAA_GMEM_NS_FIXED +
+          ((float)batch->num_draws * (float)bins *
+           (unbinned ? MSAA_GMEM_NS_PER_DRAW_BIN_NOBIN : MSAA_GMEM_NS_PER_DRAW_BIN));
+}
+
 /**
  * A magic 8-ball that tells the gmem code whether we should do bypass mode
  * for moar fps.
@@ -189,6 +218,14 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
    if (use_bypass)
       return true;
 
+   const bool msaa = batch->ctx->screen->max_bins_per_pipe && (pfb->samples > 1);
+
+   /* Nothing is known yet about the samples: sysmem if GMEM alone would
+    * take more than a frame or two.
+    */
+   if (msaa && !history->num_results)
+      return msaa_gmem_ns(batch) > 30e6f;
+
    if (history->num_results > 0) {
       uint32_t total_samples = 0;
 
@@ -207,6 +244,15 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
        */
       if (avg_samples < 500.0f)
          return true;
+
+      if (msaa) {
+         /* The samples of a clear cost the same either way: */
+         float cleared_samples = batch->cleared ?
+            ((float)pfb->width * (float)pfb->height * (float)pfb->samples) : 0.0f;
+         float drawn_samples = MAX2(avg_samples - cleared_samples, 0.0f);
+
+         return msaa_gmem_ns(batch) > (drawn_samples * MSAA_SYSMEM_NS_PER_SAMPLE);
+      }
 
       /* Cost-per-sample is an estimate for the average number of reads+
        * writes for a given passed sample.

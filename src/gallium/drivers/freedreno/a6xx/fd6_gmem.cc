@@ -448,7 +448,7 @@ use_hw_binning(struct fd_batch *batch)
 {
    const struct fd_gmem_stateobj *gmem = batch->gmem_state;
 
-   if ((gmem->maxpw * gmem->maxph) > 32)
+   if ((gmem->maxpw * gmem->maxph) > FD6_MAX_BINS_PER_PIPE)
       return false;
 
    return fd_binning_enabled && ((gmem->nbins_x * gmem->nbins_y) >= 2) &&

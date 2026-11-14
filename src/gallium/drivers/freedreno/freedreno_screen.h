@@ -105,6 +105,12 @@ struct fd_screen {
     */
    enum fd_gmem_reason gmem_reason_mask;
 
+   /* The most bins that a visibility stream pipe can cover, or zero if the
+    * generation backend does not tell.  With more bins per pipe than this
+    * there is no hw binning: every tile runs all the draws of the batch.
+    */
+   unsigned max_bins_per_pipe;
+
    unsigned num_perfcntr_groups;
    const struct fd_perfcntr_group *perfcntr_groups;
    struct fd_perfcntr_state *perfcntrs;
