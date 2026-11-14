@@ -540,6 +540,11 @@ struct fd_context {
                               const struct fd_tile *tile) dt;
    void (*emit_tile_fini)(struct fd_batch *batch) dt; /* optional */
 
+   /* Before the tiles of each band but the first one rendered, which is
+    * the last one and is set up by emit_tile_init (with gmem_bands):
+    */
+   void (*emit_tile_band)(struct fd_batch *batch, unsigned band) dt;
+
    /* optional, for GMEM bypass: */
    void (*emit_sysmem_prep)(struct fd_batch *batch) dt;
    void (*emit_sysmem)(struct fd_batch *batch) dt;

@@ -120,6 +120,12 @@ struct fd_batch {
     */
    bool needs_wfi : 1;
 
+   /* Set when the batch has transform feedback or queries counting
+    * primitives: with the bins in bands (fd_gmem_stateobj::num_bands) the
+    * binning pass, which is where those happen, would run more than once.
+    */
+   bool no_bands : 1;
+
    /* To decide whether to render to system memory, keep track of the
     * number of draws, and whether any of them require multisample,
     * depth_test (or depth write), stencil_test, blending, and

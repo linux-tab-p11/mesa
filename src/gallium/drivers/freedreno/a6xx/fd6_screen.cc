@@ -200,6 +200,9 @@ fd6_screen_init(struct pipe_screen *pscreen)
     */
    screen->max_bins_per_pipe = FD6_MAX_BINS_PER_PIPE;
 
+   /* Only tried on a6xx (the a7xx binning pass has more to it): */
+   screen->gmem_bands = (screen->info->chip == A6XX);
+
    screen->gmem_reason_mask = (enum fd_gmem_reason)(
          FD_GMEM_CLEARS_DEPTH_STENCIL |
          FD_GMEM_DEPTH_ENABLED | FD_GMEM_STENCIL_ENABLED |
