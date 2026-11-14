@@ -218,7 +218,8 @@ template <chip CHIP>
 static inline void
 __event_write(fd_cs &cs, enum fd_gpu_event event,
               enum event_write_src esrc, enum event_write_dst edst,
-              uint32_t val, struct fd_bo *bo, uint32_t offset)
+              uint32_t val, struct fd_bo *bo, uint32_t offset,
+              bool write_val = false)
 {
    struct fd_gpu_event_info info = fd_gpu_events<CHIP>[event];
    unsigned len = info.needs_seqno ? 4 : 1;
@@ -231,9 +232,13 @@ __event_write(fd_cs &cs, enum fd_gpu_event event,
    fd_pkt7 pkt(cs, CP_EVENT_WRITE, len);
 
    if (CHIP == A6XX) {
+      /* With the timestamp bit the CP writes the time of the event instead
+       * of val: fine for the seqno of a flush, that nothing reads back, but
+       * not for the fence of the autotune results.
+       */
       pkt.add(CP_EVENT_WRITE_0(
          .event = info.raw_event,
-         .timestamp = info.needs_seqno,
+         .timestamp = info.needs_seqno && !write_val,
       ));
    } else if (CHIP >= A7XX) {
       pkt.add(CP_EVENT_WRITE7_0(
@@ -265,7 +270,7 @@ template <chip CHIP>
 static inline void
 fd6_fence_write(fd_cs &cs, uint32_t val, struct fd_bo *bo, uint32_t offset)
 {
-   __event_write<CHIP>(cs, FD_CACHE_CLEAN, EV_WRITE_USER_32B, EV_DST_RAM, val, bo, offset);
+   __event_write<CHIP>(cs, FD_CACHE_CLEAN, EV_WRITE_USER_32B, EV_DST_RAM, val, bo, offset, true);
 }
 
 template <chip CHIP>
