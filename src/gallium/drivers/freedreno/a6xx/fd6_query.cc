@@ -509,6 +509,8 @@ pipeline_stats_resume(struct fd_acc_query *aq, struct fd_batch *batch)
    unsigned reg = stats_counter_reg<CHIP>(aq);
    fd_cs cs(batch->draw);
 
+   batch->no_bands = true;
+
    emit_counter_barrier<CHIP>(cs);
 
    /* snapshot the start value: */
@@ -642,6 +644,8 @@ primitives_emitted_resume(struct fd_acc_query *aq,
                           struct fd_batch *batch) assert_dt
 {
    fd_cs cs(batch->draw);
+
+   batch->no_bands = true;
 
    emit_counter_barrier<CHIP>(cs);
 

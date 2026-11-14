@@ -675,7 +675,7 @@ update_render_cntl(fd_cs &cs, struct fd_screen *screen,
 
 template <chip CHIP>
 static void
-update_vsc_pipe(fd_cs &cs, struct fd_batch *batch)
+update_vsc_pipe(fd_cs &cs, struct fd_batch *batch, unsigned band)
 {
    struct fd_context *ctx = batch->ctx;
    struct fd6_context *fd6_ctx = fd6_context(ctx);
@@ -733,13 +733,19 @@ update_vsc_pipe(fd_cs &cs, struct fd_batch *batch)
       .bo_offset = max_vsc_pipes * fd6_ctx->vsc_draw_strm_pitch
    ));
 
-   ncrb.add(A6XX_VSC_EXPANDED_BIN_CNTL(.nx = gmem->nbins_x, .ny = gmem->nbins_y));
+   /* With bands: the rows of bins of the band, and the pipes at its
+    * absolute rows.
+    */
+   unsigned band_y0, band_rows;
+   fd_gmem_band_rows(gmem, band, &band_y0, &band_rows);
+
+   ncrb.add(A6XX_VSC_EXPANDED_BIN_CNTL(.nx = gmem->nbins_x, .ny = band_rows));
 
    for (i = 0; i < max_vsc_pipes; i++) {
-      const struct fd_vsc_pipe *pipe = &gmem->vsc_pipe[i];
+      const struct fd_vsc_pipe pipe = fd_gmem_band_pipe(gmem, band, i);
       ncrb.add(A6XX_VSC_PIPE_CONFIG_REG(i,
-         .x = pipe->x, .y = pipe->y,
-         .w = pipe->w, .h = pipe->h));
+         .x = pipe.x, .y = pipe.y,
+         .w = pipe.w, .h = pipe.h));
    }
 
    ncrb.add(A6XX_VSC_PIPE_DATA_PRIM_BASE(.bo = fd6_ctx->vsc_prim_strm));
@@ -1094,7 +1100,7 @@ set_bin_size(fd_crb &crb, const struct fd_gmem_stateobj *gmem, struct bin_size_p
 
 template <chip CHIP>
 static void
-emit_binning_pass(fd_cs &cs, struct fd_batch *batch) assert_dt
+emit_binning_pass(fd_cs &cs, struct fd_batch *batch, unsigned band) assert_dt
 {
    const struct fd_gmem_stateobj *gmem = batch->gmem_state;
 
@@ -1115,7 +1121,7 @@ emit_binning_pass(fd_cs &cs, struct fd_batch *batch) assert_dt
    fd_pkt4(cs, 1)
       .add(A6XX_VFD_RENDER_MODE(.render_mode = BINNING_PASS));
 
-   update_vsc_pipe<CHIP>(cs, batch);
+   update_vsc_pipe<CHIP>(cs, batch, band);
 
    fd6_event_write<CHIP>(batch->ctx, cs, FD_VSC_BINNING_START);
 
@@ -1290,6 +1296,100 @@ emit_preamble(struct fd_context *ctx, fd_cs &cs, bool gmem)
 }
 
 /* before first tile */
+/* The binning pass of a band of bins (the only one without bands), and what
+ * the draw pass of its tiles needs after it.
+ */
+template <chip CHIP>
+static void
+emit_band_binning(fd_cs &cs, struct fd_batch *batch, unsigned band) assert_dt
+{
+   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+   const struct fd_gmem_stateobj *gmem = batch->gmem_state;
+   struct fd_screen *screen = batch->ctx->screen;
+
+   /* enable stream-out during binning pass: */
+   with_crb (cs, 18) {
+      crb.add(VPC_SO_OVERRIDE(CHIP, false));
+
+      set_bin_size<CHIP>(crb, gmem, {
+            .render_mode = BINNING_PASS,
+            .buffers_location = BUFFERS_IN_GMEM,
+            .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
+      });
+   }
+
+   update_render_cntl<CHIP>(cs, screen, pfb, true);
+   emit_binning_pass<CHIP>(cs, batch, band);
+
+   with_crb (cs, 18) {
+      /* and disable stream-out for draw pass: */
+      crb.add(VPC_SO_OVERRIDE(CHIP, true));
+
+      /*
+       * NOTE: even if we detect VSC overflow and disable use of
+       * visibility stream in draw pass, it is still safe to execute
+       * the reset of these cmds:
+       */
+
+      set_bin_size<CHIP>(crb, gmem, {
+            .render_mode = RENDERING_PASS,
+            .force_lrz_write_dis = !screen->info->props.has_lrz_feedback,
+            .buffers_location = BUFFERS_IN_GMEM,
+            .lrz_feedback_zmode_mask = screen->info->props.has_lrz_feedback
+                                          ? LRZ_FEEDBACK_EARLY_Z_LATE_Z
+                                          : LRZ_FEEDBACK_NONE,
+      });
+   }
+
+   fd_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1)
+      .add(0x1);
+
+   /* Upload state regs to memory to be restored on skipsaverestore
+    * preemption.
+    */
+   fd_pkt7(cs, CP_REG_TO_MEM, 3)
+      .add(CP_REG_TO_MEM_0(
+         .reg = REG_A6XX_VSC_CHANNEL_VISIBILITY(0),
+         .cnt = 32,
+      ))
+      .add(A5XX_CP_REG_TO_MEM_DEST(
+         control_ptr(fd6_context(batch->ctx), vsc_state)
+      ));
+}
+
+/* Before the tiles of the next band of a batch with the bins in bands (the
+ * first one is set up in fd6_emit_tile_init()): its binning pass.
+ */
+template <chip CHIP>
+static void
+fd6_emit_tile_band(struct fd_batch *batch, unsigned band) assert_dt
+{
+   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+   struct fd_screen *screen = batch->ctx->screen;
+   fd_cs cs(batch->gmem);
+
+   /* No hw binning for this batch, as when it has no draws: the tiles do
+    * not use the visibility streams, see fd6_emit_tile_init().
+    */
+   if (!use_hw_binning(batch))
+      return;
+
+   fd_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1)
+      .add(0x0);
+
+   /* The draw states are still the ones of the last draw of the last tile.
+    * As turnip found out to be needed, disable them all before the binning
+    * pass.
+    */
+   fd_pkt7(cs, CP_SET_DRAW_STATE, 3)
+      .add(CP_SET_DRAW_STATE__0(0, .disable_all_groups = true))
+      .add(CP_SET_DRAW_STATE__ADDR(0));
+
+   emit_band_binning<CHIP>(cs, batch, band);
+
+   update_render_cntl<CHIP>(cs, screen, pfb, false);
+}
+
 template <chip CHIP>
 static void
 fd6_emit_tile_init(struct fd_batch *batch) assert_dt
@@ -1339,54 +1439,7 @@ fd6_emit_tile_init(struct fd_batch *batch) assert_dt
    }
 
    if (use_hw_binning(batch)) {
-      /* enable stream-out during binning pass: */
-      with_crb (cs, 18) {
-         crb.add(VPC_SO_OVERRIDE(CHIP, false));
-
-         set_bin_size<CHIP>(crb, gmem, {
-               .render_mode = BINNING_PASS,
-               .buffers_location = BUFFERS_IN_GMEM,
-               .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
-         });
-      }
-
-      update_render_cntl<CHIP>(cs, screen, pfb, true);
-      emit_binning_pass<CHIP>(cs, batch);
-
-      with_crb (cs, 18) {
-         /* and disable stream-out for draw pass: */
-         crb.add(VPC_SO_OVERRIDE(CHIP, true));
-
-         /*
-          * NOTE: even if we detect VSC overflow and disable use of
-          * visibility stream in draw pass, it is still safe to execute
-          * the reset of these cmds:
-          */
-
-         set_bin_size<CHIP>(crb, gmem, {
-               .render_mode = RENDERING_PASS,
-               .force_lrz_write_dis = !screen->info->props.has_lrz_feedback,
-               .buffers_location = BUFFERS_IN_GMEM,
-               .lrz_feedback_zmode_mask = screen->info->props.has_lrz_feedback
-                                             ? LRZ_FEEDBACK_EARLY_Z_LATE_Z
-                                             : LRZ_FEEDBACK_NONE,
-         });
-      }
-
-      fd_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1)
-         .add(0x1);
-
-      /* Upload state regs to memory to be restored on skipsaverestore
-       * preemption.
-       */
-      fd_pkt7(cs, CP_REG_TO_MEM, 3)
-         .add(CP_REG_TO_MEM_0(
-            .reg = REG_A6XX_VSC_CHANNEL_VISIBILITY(0),
-            .cnt = 32,
-         ))
-         .add(A5XX_CP_REG_TO_MEM_DEST(
-            control_ptr(fd6_context(batch->ctx), vsc_state)
-         ));
+      emit_band_binning<CHIP>(cs, batch, gmem->num_bands - 1);
    } else {
       with_crb (cs, 18) {
          /* no binning pass, so enable stream-out for draw pass: */
@@ -1451,7 +1504,11 @@ fd6_emit_tile_prep(struct fd_batch *batch, const struct fd_tile *tile)
    }
 
    if (use_hw_binning(batch)) {
-      const struct fd_vsc_pipe *pipe = &gmem->vsc_pipe[tile->p];
+      /* As it was set up for the binning pass of the band of the tile, so
+       * without the rows that the last band may not have:
+       */
+      const struct fd_vsc_pipe pipe =
+         fd_gmem_band_pipe(gmem, tile->band, tile->p);
       unsigned num_vsc_pipes = screen->info->num_vsc_pipes;
 
       fd_pkt7(cs, CP_WAIT_FOR_ME, 0);
@@ -1462,7 +1519,7 @@ fd6_emit_tile_prep(struct fd_batch *batch, const struct fd_tile *tile)
       fd_pkt7(cs, CP_SET_BIN_DATA5, 7)
          /* A702 also sets BIT(0) but that hangchecks */
          .add(CP_SET_BIN_DATA5_0(
-            .vsc_size = pipe->w * pipe->h,
+            .vsc_size = pipe.w * pipe.h,
             .vsc_n = tile->n,
          ))
          .add(NO_ABS_MASK_CP_SET_BIN_DATA5_BIN_DATA_ADDR(
@@ -2514,6 +2571,7 @@ fd6_gmem_init(struct pipe_context *pctx)
    ctx->emit_tile = fd6_emit_tile<CHIP>;
    ctx->emit_tile_gmem2mem = fd6_emit_tile_gmem2mem<CHIP>;
    ctx->emit_tile_fini = fd6_emit_tile_fini<CHIP>;
+   ctx->emit_tile_band = fd6_emit_tile_band<CHIP>;
    ctx->emit_sysmem_prep = fd6_emit_sysmem_prep<CHIP>;
    ctx->emit_sysmem = fd6_emit_sysmem<CHIP>;
    ctx->emit_sysmem_fini = fd6_emit_sysmem_fini<CHIP>;

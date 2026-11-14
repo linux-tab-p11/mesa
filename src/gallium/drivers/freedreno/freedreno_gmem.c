@@ -277,10 +277,22 @@ gmem_stateobj_init(struct fd_screen *screen, struct gmem_key *key)
    gmem->key = key;
    list_inithead(&gmem->node);
 
-   const unsigned npipes = screen->info->num_vsc_pipes;
+   /* FD_BANDTEST=n: at most n pipes of n bins, to try the bands (see below)
+    * with small framebuffers.
+    */
+   static int bandtest = -1;
+   if (bandtest < 0)
+      bandtest = debug_get_num_option("FD_BANDTEST", 0);
+   const bool test_bands = (bandtest > 0) && screen->gmem_bands;
+   const unsigned npipes =
+      test_bands ? MIN2(bandtest, screen->info->num_vsc_pipes)
+                 : screen->info->num_vsc_pipes;
+   const unsigned max_bins_per_pipe =
+      test_bands ? MIN2(bandtest, screen->max_bins_per_pipe)
+                 : screen->max_bins_per_pipe;
    uint32_t i, j, t, xoff, yoff;
    uint32_t tpp_x, tpp_y;
-   int tile_n[npipes];
+   int tile_n[32];
 
    calc_nbins(key, gmem);
 
@@ -326,6 +338,53 @@ gmem_stateobj_init(struct fd_screen *screen, struct gmem_key *key)
          tpp_x += 1;
    }
 
+   gmem->num_bands = 1;
+   gmem->band_h = gmem->nbins_y;
+
+   /* Too many bins for the pipes: split them in horizontal bands, each
+    * small enough for the pipes.  The pipes get as wide as they can, so
+    * that as many rows of them as possible fit in a band.
+    */
+   if (screen->gmem_bands && !FD_DBG(NOBIN) &&
+       ((tpp_x * tpp_y) > max_bins_per_pipe)) {
+      const unsigned max = max_bins_per_pipe;
+      unsigned best_bands = ~0, best_w = 0, best_h = 0, best_band_h = 0;
+
+      for (unsigned h = 1; h <= max; h++) {
+         unsigned w = max / h;
+         unsigned pipes_x = DIV_ROUND_UP(gmem->nbins_x, w);
+
+         if (pipes_x > npipes)
+            continue;
+
+         unsigned band_h = (npipes / pipes_x) * h;
+         unsigned bands = DIV_ROUND_UP(gmem->nbins_y, band_h);
+
+         if (bands < best_bands) {
+            best_bands = bands;
+            best_w = w;
+            best_h = h;
+            best_band_h = band_h;
+         }
+      }
+
+      /* num_bands is 8 bits; and with no layout at all (too many bins in
+       * a row for the pipes) there is no hw binning, as without bands.
+       */
+      if (best_bands <= 255) {
+         gmem->num_bands = best_bands;
+         gmem->band_h = MIN2(best_band_h, gmem->nbins_y);
+         tpp_x = best_w;
+         tpp_y = best_h;
+      }
+   }
+
+   if (FD_DBG(MSGS) && (gmem->num_bands > 1)) {
+      mesa_logi("%ux%u bins in %u bands of %u rows, pipes of %ux%u",
+                gmem->nbins_x, gmem->nbins_y, gmem->num_bands, gmem->band_h,
+                tpp_x, tpp_y);
+   }
+
 #if MESA_DEBUG
    tpp_x = debug_get_num_option("TPP_X", tpp_x);
    tpp_y = debug_get_num_option("TPP_Y", tpp_y);
@@ -344,14 +403,14 @@ gmem_stateobj_init(struct fd_screen *screen, struct gmem_key *key)
          yoff += tpp_y;
       }
 
-      if (yoff >= gmem->nbins_y) {
+      if (yoff >= gmem->band_h) {
          break;
       }
 
       pipe->x = xoff;
       pipe->y = yoff;
       pipe->w = MIN2(tpp_x, gmem->nbins_x - xoff);
-      pipe->h = MIN2(tpp_y, gmem->nbins_y - yoff);
+      pipe->h = MIN2(tpp_y, gmem->band_h - yoff);
 
       xoff += tpp_x;
    }
@@ -387,12 +446,17 @@ gmem_stateobj_init(struct fd_screen *screen, struct gmem_key *key)
       bh = MIN2(gmem->bin_h, key->miny + key->height - yoff);
       assert(bh > 0);
 
+      /* the slots of the pipes start again in each band: */
+      if ((i % gmem->band_h) == 0)
+         memset(tile_n, 0, sizeof(tile_n));
+
       for (j = 0; j < gmem->nbins_x; j++) {
          struct fd_tile *tile = &gmem->tile[t];
          uint32_t p;
 
          /* pipe number: */
-         p = ((i / tpp_y) * DIV_ROUND_UP(gmem->nbins_x, tpp_x)) + (j / tpp_x);
+         p = (((i % gmem->band_h) / tpp_y) *
+              DIV_ROUND_UP(gmem->nbins_x, tpp_x)) + (j / tpp_x);
          assert(p < gmem->num_vsc_pipes);
 
          /* clip bin width: */
@@ -402,6 +466,7 @@ gmem_stateobj_init(struct fd_screen *screen, struct gmem_key *key)
          tile->n = !is_a20x(screen) ? tile_n[p]++
                                     : ((i % tpp_y + 1) << 3 | (j % tpp_x + 1));
          tile->p = p;
+         tile->band = i / gmem->band_h;
          tile->bin_w = bw;
          tile->bin_h = bh;
          tile->xoff = xoff;
@@ -660,7 +725,19 @@ render_tiles(struct fd_batch *batch, struct fd_gmem_stateobj *gmem) assert_dt
    if (batch->restore)
       ctx->stats.batch_restore++;
 
-   for (i = 0; i < (gmem->nbins_x * gmem->nbins_y); i++) {
+   /* The bands go from the bottom one up (as in turnip, where clears
+    * were lost going top-down); without bands there is one.
+    */
+   for (unsigned band = gmem->num_bands; band-- > 0;) {
+   unsigned band_y0, band_rows;
+
+   fd_gmem_band_rows(gmem, band, &band_y0, &band_rows);
+
+   if (band != (gmem->num_bands - 1))
+      ctx->emit_tile_band(batch, band);
+
+   for (i = band_y0 * gmem->nbins_x;
+        i < ((band_y0 + band_rows) * gmem->nbins_x); i++) {
       struct fd_tile *tile = &gmem->tile[i];
 
       trace_start_tile(&batch->trace, batch->gmem, tile->bin_h, tile->yoff, tile->bin_w,
@@ -689,6 +766,7 @@ render_tiles(struct fd_batch *batch, struct fd_gmem_stateobj *gmem) assert_dt
 
       /* emit gmem2mem to transfer tile back to system memory: */
       ctx->emit_tile_gmem2mem(batch, tile);
+   }
    }
 
    if (ctx->emit_tile_fini)
@@ -833,6 +911,26 @@ fd_gmem_render_tiles(struct fd_batch *batch)
       ctx->stats.batch_sysmem++;
    } else {
       struct fd_gmem_stateobj *gmem = lookup_gmem_state(batch, false, false);
+
+      /* The binning pass of each band would repeat the transform feedback
+       * and count the primitives again:
+       */
+      if ((gmem->num_bands > 1) && batch->no_bands && ctx->emit_sysmem_prep &&
+          !(batch->gmem_reason & ~ctx->screen->gmem_reason_mask)) {
+         fd_screen_lock(ctx->screen);
+         fd_gmem_reference(&gmem, NULL);
+         fd_screen_unlock(ctx->screen);
+
+         if (ctx->query_prepare)
+            ctx->query_prepare(batch, 1);
+         render_sysmem(batch);
+         ctx->stats.batch_sysmem++;
+
+         flush_ring(batch);
+         u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
+         return;
+      }
+
       batch->gmem_state = gmem;
       trace_render_gmem(&batch->trace, batch->gmem, gmem->nbins_x, gmem->nbins_y,
                         gmem->bin_w, gmem->bin_h);
@@ -876,6 +974,12 @@ fd_gmem_estimate_bins(struct fd_batch *batch, bool *unbinned)
 
    *unbinned = screen->max_bins_per_pipe &&
                ((gmem->maxpw * gmem->maxph) > screen->max_bins_per_pipe);
+
+   /* Each band has its binning pass, which reads all the draws: count it
+    * as that many more bins.
+    */
+   if (gmem->num_bands > 1)
+      nbins += (gmem->num_bands - 1) * (nbins / gmem->num_bands);
 
    fd_screen_lock(screen);
    fd_gmem_reference(&gmem, NULL);

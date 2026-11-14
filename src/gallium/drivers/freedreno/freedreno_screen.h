@@ -111,6 +111,11 @@ struct fd_screen {
     */
    unsigned max_bins_per_pipe;
 
+   /* Whether the generation backend can split the bins in bands, see
+    * fd_gmem_stateobj::num_bands (it then provides emit_tile_band).
+    */
+   bool gmem_bands;
+
    unsigned num_perfcntr_groups;
    const struct fd_perfcntr_group *perfcntr_groups;
    struct fd_perfcntr_state *perfcntrs;
