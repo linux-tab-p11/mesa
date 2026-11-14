@@ -225,6 +225,9 @@ static void
 batch_draw_tracking(struct fd_batch *batch, const struct pipe_draw_info *info,
                     const struct pipe_draw_indirect_info *indirect) assert_dt
 {
+   if (batch->ctx->streamout.num_targets > 0)
+      batch->no_bands = true;
+
    struct fd_context *ctx = batch->ctx;
 
    if (!needs_draw_tracking(batch, info, indirect))
