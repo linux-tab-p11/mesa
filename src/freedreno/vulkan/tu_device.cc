@@ -2856,6 +2856,89 @@ tu_device_destroy_mutexes(struct tu_device *device)
    }
 }
 
+/* Static pipeline draw states (rasterizer, blend, vertex input...) only
+ * contain register values, and pipelines often have identical ones: e.g.
+ * Flutter's Impeller alternates two pipelines at every draw that differ only
+ * in a few states. Since every pipeline has its own copy, the CP sees them
+ * change and executes them again at every draw, in every tile with GMEM
+ * rendering. Share one copy of identical draw states, so that
+ * tu_draw_state_batch_emit() leaves them out.
+ */
+struct tu_draw_state_cache_entry {
+   uint32_t dwords;
+   const uint32_t *data;
+   struct tu_draw_state state;
+};
+
+static uint32_t
+tu_draw_state_cache_hash(const void *key)
+{
+   const struct tu_draw_state_cache_entry *e =
+      (const struct tu_draw_state_cache_entry *) key;
+   return _mesa_hash_data(e->data, e->dwords * 4) ^ e->dwords;
+}
+
+static bool
+tu_draw_state_cache_equal(const void *a, const void *b)
+{
+   const struct tu_draw_state_cache_entry *ea =
+      (const struct tu_draw_state_cache_entry *) a;
+   const struct tu_draw_state_cache_entry *eb =
+      (const struct tu_draw_state_cache_entry *) b;
+   return ea->dwords == eb->dwords &&
+          !memcmp(ea->data, eb->data, ea->dwords * 4);
+}
+
+/* Bound on the memory of the shared copies, which live as long as the
+ * device: past it the draw states are not shared.
+ */
+#define TU_DRAW_STATE_CACHE_MAX_DWORDS (64 * 1024)
+
+/* Return a shared copy of the draw state with the given contents, or \a state
+ * itself if it cannot be shared.
+ */
+struct tu_draw_state
+tu_draw_state_cache_get(struct tu_device *dev, const uint32_t *data,
+                        uint32_t dwords, struct tu_draw_state state)
+{
+   if (!dwords || state.writeable || dwords != state.size)
+      return state;
+
+   struct tu_draw_state_cache_entry key = { dwords, data, {} };
+   struct tu_draw_state result = state;
+
+   mtx_lock(&dev->draw_state_cache.mtx);
+
+   struct hash_entry *he =
+      _mesa_hash_table_search(dev->draw_state_cache.table, &key);
+   if (he) {
+      result = ((struct tu_draw_state_cache_entry *) he->data)->state;
+   } else if (dev->draw_state_cache.dwords + dwords <=
+              TU_DRAW_STATE_CACHE_MAX_DWORDS) {
+      struct tu_cs cs;
+      struct tu_draw_state shared =
+         tu_cs_draw_state(&dev->draw_state_cache.cs, &cs, dwords);
+      struct tu_draw_state_cache_entry *e =
+         rzalloc(dev->draw_state_cache.table, struct tu_draw_state_cache_entry);
+      uint32_t *copy = (uint32_t *)
+         ralloc_array_size(e, sizeof(uint32_t), dwords);
+      if (shared.iova && e && copy) {
+         memcpy(cs.cur, data, dwords * 4);
+         cs.cur += dwords;
+         memcpy(copy, data, dwords * 4);
+         e->dwords = dwords;
+         e->data = copy;
+         e->state = shared;
+         _mesa_hash_table_insert(dev->draw_state_cache.table, e, e);
+         dev->draw_state_cache.dwords += dwords;
+         result = shared;
+      }
+   }
+
+   mtx_unlock(&dev->draw_state_cache.mtx);
+   return result;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 tu_CreateDevice(VkPhysicalDevice physicalDevice,
                 const VkDeviceCreateInfo *pCreateInfo,
@@ -3191,6 +3274,13 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    tu_cs_init(&device->sub_cs, device, TU_CS_MODE_SUB_STREAM, 1024, "device sub cs");
 
+   mtx_init(&device->draw_state_cache.mtx, mtx_plain);
+   device->draw_state_cache.table =
+      _mesa_hash_table_create(NULL, tu_draw_state_cache_hash,
+                              tu_draw_state_cache_equal);
+   tu_cs_init(&device->draw_state_cache.cs, device, TU_CS_MODE_SUB_STREAM,
+              1024, "draw state cache");
+
    if (device->vk.enabled_features.performanceCounterQueryPools) {
       /* Prepare command streams setting pass index to the PERF_CNTRS_REG
        * from 0 to 31. One of these will be picked up at cmd submit time
@@ -3337,6 +3427,9 @@ fail_autotune:
 fail_prepare_perfcntrs_pass_cs:
    free(device->perfcntrs_pass_cs_entries);
 fail_perfcntrs_pass_entries_alloc:
+   tu_cs_finish(&device->draw_state_cache.cs);
+   _mesa_hash_table_destroy(device->draw_state_cache.table, NULL);
+   mtx_destroy(&device->draw_state_cache.mtx);
    tu_cs_finish(&device->sub_cs);
    vk_pipeline_cache_destroy(device->mem_cache, &device->vk.alloc);
 fail_pipeline_cache:
@@ -3422,6 +3515,9 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    vk_pipeline_cache_destroy(device->mem_cache, &device->vk.alloc);
 
+   tu_cs_finish(&device->draw_state_cache.cs);
+   _mesa_hash_table_destroy(device->draw_state_cache.table, NULL);
+   mtx_destroy(&device->draw_state_cache.mtx);
    tu_cs_finish(&device->sub_cs);
 
    free(device->perfcntrs_pass_cs_entries);
