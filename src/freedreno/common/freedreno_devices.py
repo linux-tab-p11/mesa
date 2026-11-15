@@ -340,6 +340,7 @@ add_gpus([
             # The A610 does without CP_REG_WRITE, and the tracked writes
             # cost GPU time in every tile.
             has_cp_reg_write = False,
+            light_tile_switch = True,
         )],
         num_ccu = 1,
         tile_align_w = 32,

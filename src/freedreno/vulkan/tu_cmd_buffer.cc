@@ -1825,14 +1825,18 @@ tu6_emit_tile_select(struct tu_cmd_buffer *cmd,
    tu6_emit_window_offset<CHIP>(cs, x1, y1);
 
    unsigned slot = ffs(tile->slot_mask) - 1;
+   const bool light =
+      cmd->device->physical_device->info->props.light_tile_switch;
 
    if (hw_binning) {
       bool abs_mask =
          cmd->device->physical_device->info->props.has_abs_bin_mask;
-      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+      if (!light) {
+         tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
 
-      tu_cs_emit_pkt7(cs, CP_SET_MODE, 1);
-      tu_cs_emit(cs, 0x0);
+         tu_cs_emit_pkt7(cs, CP_SET_MODE, 1);
+         tu_cs_emit(cs, 0x0);
+      }
 
       tu_cs_emit_pkt7(cs, CP_SET_BIN_DATA5_OFFSET, abs_mask ? 5 : 4);
       /* A702 also sets BIT(0) but that hangchecks */
@@ -1855,8 +1859,10 @@ tu6_emit_tile_select(struct tu_cmd_buffer *cmd,
    tu_cs_emit_pkt7(cs, CP_SET_VISIBILITY_OVERRIDE, 1);
    tu_cs_emit(cs, !hw_binning);
 
-   tu_cs_emit_pkt7(cs, CP_SET_MODE, 1);
-   tu_cs_emit(cs, 0x0);
+   if (!light) {
+      tu_cs_emit_pkt7(cs, CP_SET_MODE, 1);
+      tu_cs_emit(cs, 0x0);
+   }
 
    if (cmd->fdm_bin_patchpoints.size != 0) {
       VkRect2D bin = {
@@ -4066,7 +4072,8 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit_call(cs, &cmd->tile_store_cs);
 
    tu_clone_trace_range<CHIP>(cmd, cs, &cmd->trace, cmd->trace_renderpass_start, u_trace_end_iterator(&cmd->rp_trace));
-   tu_cs_emit_wfi(cs);
+   if (!cmd->device->physical_device->info->props.light_tile_switch)
+      tu_cs_emit_wfi(cs);
 
    tu_set_render_mode<CHIP>(cs, {RM6_BIN_RENDER_END});
 
