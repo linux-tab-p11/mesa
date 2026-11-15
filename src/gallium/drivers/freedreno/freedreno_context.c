@@ -520,6 +520,7 @@ fd_trace_record_ts(struct u_trace *ut, void *cs, void *timestamps,
 
    batch->ctx->record_timestamp(ring, fd_resource(buffer)->bo, offset_B);
    batch->last_timestamp_cmd = ring->cur;
+   batch->ib2_skip_unsafe = true;
 
    return true;
 }
