@@ -336,7 +336,11 @@ add_gpus([
         GPUId(610),
     ], A6xxGPUInfo(
         CHIP.A6XX,
-        [a6xx_base, a6xx_gen1_low],
+        [a6xx_base, a6xx_gen1_low, GPUProps(
+            # The A610 does without CP_REG_WRITE, and the tracked writes
+            # cost GPU time in every tile.
+            has_cp_reg_write = False,
+        )],
         num_ccu = 1,
         tile_align_w = 32,
         tile_align_h = 16,
