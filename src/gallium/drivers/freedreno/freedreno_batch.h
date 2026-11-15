@@ -120,6 +120,12 @@ struct fd_batch {
     */
    bool needs_wfi : 1;
 
+   /* Set when the draw ring holds commands that must run in each tile even
+    * after its last visible draw (queries, timestamps): the tiles must not
+    * leave the draw ring early (CP_SKIP_IB2_ENABLE_LOCAL).
+    */
+   bool ib2_skip_unsafe : 1;
+
    /* Set when the batch has transform feedback or queries counting
     * primitives: with the bins in bands (fd_gmem_stateobj::num_bands) the
     * binning pass, which is where those happen, would run more than once.
