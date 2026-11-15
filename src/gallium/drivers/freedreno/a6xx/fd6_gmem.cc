@@ -1511,10 +1511,12 @@ fd6_emit_tile_prep(struct fd_batch *batch, const struct fd_tile *tile)
          fd_gmem_band_pipe(gmem, tile->band, tile->p);
       unsigned num_vsc_pipes = screen->info->num_vsc_pipes;
 
-      fd_pkt7(cs, CP_WAIT_FOR_ME, 0);
+      if (!screen->info->props.light_tile_switch) {
+         fd_pkt7(cs, CP_WAIT_FOR_ME, 0);
 
-      fd_pkt7(cs, CP_SET_MODE, 1)
-         .add(0x0);
+         fd_pkt7(cs, CP_SET_MODE, 1)
+            .add(0x0);
+      }
 
       fd_pkt7(cs, CP_SET_BIN_DATA5, 7)
          /* A702 also sets BIT(0) but that hangchecks */
@@ -1581,8 +1583,10 @@ fd6_emit_tile_prep(struct fd_batch *batch, const struct fd_tile *tile)
       });
    }
 
-   fd_pkt7(cs, CP_SET_MODE, 1)
-      .add(0x0);
+   if (!screen->info->props.light_tile_switch) {
+      fd_pkt7(cs, CP_SET_MODE, 1)
+         .add(0x0);
+   }
 }
 
 static void
