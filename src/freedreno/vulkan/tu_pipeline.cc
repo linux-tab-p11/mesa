@@ -3969,14 +3969,36 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
    emit_pipeline_state(keep, remove, pipeline_set, tu_##name##_state,         \
                        ARRAY_SIZE(tu_##name##_state), extra_cond, builder)
 
+   /* Static states made only of register values, which identical pipelines
+    * can share (see tu_draw_state_cache_get()). Not the viewport and scissor,
+    * patched with FDM, nor states with addresses.
+    */
+   const uint32_t shared_states =
+      BITFIELD_BIT(TU_DYNAMIC_STATE_RAST) |
+      BITFIELD_BIT(TU_DYNAMIC_STATE_DEPTH_BIAS) |
+      BITFIELD_BIT(TU_DYNAMIC_STATE_BLEND_CONSTANTS) |
+      BITFIELD_BIT(TU_DYNAMIC_STATE_DS) |
+      BITFIELD_BIT(TU_DYNAMIC_STATE_RB_DEPTH_CNTL) |
+      BITFIELD_BIT(TU_DYNAMIC_STATE_SAMPLE_LOCATIONS) |
+      BITFIELD_BIT(TU_DYNAMIC_STATE_VB_STRIDE) |
+      BITFIELD_BIT(TU_DYNAMIC_STATE_BLEND) |
+      BITFIELD_BIT(TU_DYNAMIC_STATE_VERTEX_INPUT) |
+      BITFIELD_BIT(TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM);
+
 #define DRAW_STATE_COND(name, id, extra_cond, ...)                            \
    if (EMIT_STATE(name, extra_cond)) {                                        \
       unsigned size = tu6_##name##_size<CHIP>(builder->device, __VA_ARGS__);  \
       if (size > 0) {                                                         \
          tu_cs_begin_sub_stream(&pipeline->cs, size, &cs);                    \
          tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
+         const uint32_t *data = cs.start;                                     \
+         const uint32_t dwords = cs.cur - cs.start;                           \
          pipeline->dynamic_state[id] =                                        \
             tu_cs_end_draw_state(&pipeline->cs, &cs);                         \
+         if (shared_states & BITFIELD_BIT(id))                                \
+            pipeline->dynamic_state[id] =                                     \
+               tu_draw_state_cache_get(builder->device, data, dwords,         \
+                                       pipeline->dynamic_state[id]);          \
       }                                                                       \
       pipeline->set_state_mask |= (1u << id);                                 \
    }
@@ -4487,6 +4509,9 @@ tu_pipeline_builder_parse_rasterization_order(
       .single_prim_mode = gmem_prim_mode,
       .ccusinglecachelinesize = 2,
    ));
+   pipeline->prim_order.state_gmem =
+      tu_draw_state_cache_get(builder->device, cs.start, cs.cur - cs.start,
+                              pipeline->prim_order.state_gmem);
 }
 
 static void

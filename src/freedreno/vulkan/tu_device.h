@@ -13,6 +13,7 @@
 #include "tu_common.h"
 #include "perfcntrs/freedreno_perfcntr.h"
 
+#include "util/hash_table.h"
 #include "util/rwlock.h"
 #include "util/u_vector.h"
 #include "util/vma.h"
@@ -435,6 +436,16 @@ struct tu_device
 
    struct tu_cs sub_cs;
 
+   /* Shared copies of identical static pipeline draw states, see
+    * tu_draw_state_cache_get().
+    */
+   struct {
+      mtx_t mtx;
+      struct hash_table *table;
+      struct tu_cs cs;
+      uint32_t dwords;
+   } draw_state_cache;
+
    /* Command streams to set pass index to a scratch reg */
    struct tu_cs_entry *perfcntrs_pass_cs_entries;
 
@@ -760,5 +771,9 @@ tu_bo_ib_flags(struct tu_device *dev)
     */
    return TU_BO_ALLOC_NO_32B_ROLLOVER;
 }
+
+struct tu_draw_state
+tu_draw_state_cache_get(struct tu_device *dev, const uint32_t *data,
+                        uint32_t dwords, struct tu_draw_state state);
 
 #endif /* TU_DEVICE_H */
