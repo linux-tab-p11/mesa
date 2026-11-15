@@ -547,6 +547,12 @@ struct tu_cmd_state
    struct tu_draw_state prim_order_gmem;
 
    struct tu_draw_state vs_params;
+
+   /* Draw states set at pipeline bind and descriptor set emission, emitted
+    * together with the other draw states of the next draw (one
+    * CP_SET_DRAW_STATE per draw).
+    */
+   struct tu_draw_state_batch pending_draw_states;
    struct tu_draw_state fs_params;
 
    /* Index buffer */
@@ -944,13 +950,6 @@ void tu6_apply_depth_bounds_workaround(struct tu_device *device,
 
 void
 tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state);
-
-/* Draw states to set together, see tu_draw_state_batch_emit(). */
-struct tu_draw_state_batch {
-   uint32_t count;
-   uint8_t ids[TU_DRAW_STATE_COUNT];
-   struct tu_draw_state states[TU_DRAW_STATE_COUNT];
-};
 
 void
 tu_draw_state_batch_add(struct tu_draw_state_batch *batch, uint32_t id,
