@@ -5264,6 +5264,10 @@ tu_CmdClearAttachments(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
 
+   /* Not a draw for the visibility stream: must not be skipped */
+   if (cmd->state.rp.drawcall_count)
+      cmd->state.rp.ib2_skip_unsafe = true;
+
    for (uint32_t j = 0; j < attachmentCount; j++) {
       if ((pAttachments[j].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0)
          continue;

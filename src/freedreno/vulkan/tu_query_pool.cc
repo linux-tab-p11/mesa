@@ -1457,6 +1457,9 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    assert(query < pool->size);
 
+   if (cmdbuf->state.pass)
+      cmdbuf->state.rp.ib2_skip_unsafe = true;
+
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
       /* In freedreno, there is no implementation difference between
@@ -2067,6 +2070,9 @@ tu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    assert(query < pool->size);
 
+   if (cmdbuf->state.pass)
+      cmdbuf->state.rp.ib2_skip_unsafe = true;
+
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
       emit_end_occlusion_query<CHIP>(cmdbuf, pool, query);
@@ -2107,6 +2113,9 @@ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
+
+   if (cmd->state.pass)
+      cmd->state.rp.ib2_skip_unsafe = true;
 
    /* Inside a render pass, just write the timestamp multiple times so that
     * the user gets the last one if we use GMEM. There isn't really much
