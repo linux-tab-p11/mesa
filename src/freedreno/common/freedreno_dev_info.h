@@ -306,6 +306,12 @@ struct fd_dev_info {
        */
       bool prede_nop_quirk;
 
+      /* Switch tiles without CP_WAIT_FOR_ME, CP_SET_MODE and without a WFI at
+       * the end of each tile: this saves a few percent of GPU time in
+       * tile-heavy render passes.
+       */
+      bool light_tile_switch;
+
       /* Whether the sad instruction (iadd3) is supported. */
       bool has_sad;
 
