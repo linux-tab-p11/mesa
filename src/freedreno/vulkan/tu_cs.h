@@ -71,6 +71,13 @@ struct tu_draw_state {
    bool writeable;
 };
 
+/* Draw states to set together, see tu_draw_state_batch_emit(). */
+struct tu_draw_state_batch {
+   uint32_t count;
+   uint8_t ids[32];
+   struct tu_draw_state states[32];
+};
+
 struct tu_bo_array {
    struct tu_bo **bos;
    uint32_t bo_count;

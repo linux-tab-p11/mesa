@@ -1343,6 +1343,13 @@ void
 tu_draw_state_batch_add(struct tu_draw_state_batch *batch, uint32_t id,
                         struct tu_draw_state state)
 {
+   for (uint32_t i = 0; i < batch->count; i++) {
+      if (batch->ids[i] == id) {
+         batch->states[i] = state;
+         return;
+      }
+   }
+
    assert(batch->count < ARRAY_SIZE(batch->ids));
    batch->ids[batch->count] = id;
    batch->states[batch->count] = state;
@@ -2299,6 +2306,7 @@ tu_disable_draw_states(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu_cs_emit(cs, CP_SET_DRAW_STATE__1_ADDR_LO(0));
    tu_cs_emit(cs, CP_SET_DRAW_STATE__2_ADDR_HI(0));
    cs->draw_state_known = 0;
+   cmd->state.pending_draw_states.count = 0;
 
    cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
 }
@@ -5094,8 +5102,8 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
        * which may use the 3D clear path (for MSAA cases)
        */
       if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
-         tu_cs_emit_pkt7(&cmd->draw_cs, CP_SET_DRAW_STATE, 3);
-         tu_cs_emit_draw_state(&cmd->draw_cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
+         tu_draw_state_batch_add(&cmd->state.pending_draw_states,
+                                 TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
       }
    }
 }
@@ -5950,24 +5958,22 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
     * which may use the 3D clear path (for MSAA cases)
     */
    if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
-      struct tu_cs *cs = &cmd->draw_cs;
-      struct tu_draw_state_batch batch = {};
+      struct tu_draw_state_batch *batch = &cmd->state.pending_draw_states;
 
-      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
-      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_VS, pipeline->program.vs_state);
-      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);
-      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_HS, pipeline->program.hs_state);
-      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_DS, pipeline->program.ds_state);
-      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_GS, pipeline->program.gs_state);
-      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_GS_BINNING, pipeline->program.gs_binning_state);
-      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_FS, pipeline->program.fs_state);
-      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
-      tu_draw_state_batch_add(&batch, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
+      tu_draw_state_batch_add(batch, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
+      tu_draw_state_batch_add(batch, TU_DRAW_STATE_VS, pipeline->program.vs_state);
+      tu_draw_state_batch_add(batch, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);
+      tu_draw_state_batch_add(batch, TU_DRAW_STATE_HS, pipeline->program.hs_state);
+      tu_draw_state_batch_add(batch, TU_DRAW_STATE_DS, pipeline->program.ds_state);
+      tu_draw_state_batch_add(batch, TU_DRAW_STATE_GS, pipeline->program.gs_state);
+      tu_draw_state_batch_add(batch, TU_DRAW_STATE_GS_BINNING, pipeline->program.gs_binning_state);
+      tu_draw_state_batch_add(batch, TU_DRAW_STATE_FS, pipeline->program.fs_state);
+      tu_draw_state_batch_add(batch, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
+      tu_draw_state_batch_add(batch, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
 
       u_foreach_bit(i, set_state_mask)
-         tu_draw_state_batch_add(&batch, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
+         tu_draw_state_batch_add(batch, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
 
-      tu_draw_state_batch_emit(cs, &batch);
    }
 
    cmd->state.pipeline_draw_states = set_state_mask;
@@ -9105,6 +9111,9 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
    if (dirty & TU_CMD_DIRTY_DRAW_STATE) {
       tu_pipeline_update_rp_state(&cmd->state);
 
+      /* everything is emitted again below */
+      cmd->state.pending_draw_states.count = 0;
+
       tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (TU_DRAW_STATE_COUNT - 2));
 
       tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, program->config_state);
@@ -9130,8 +9139,11 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
                                cmd->state.dynamic_state[i]);
       }
    } else {
-      /* emit draw states that were just updated */
-      struct tu_draw_state_batch batch = {};
+      /* emit draw states that were just updated, together with the pending
+       * ones of pipeline bind and descriptor sets
+       */
+      struct tu_draw_state_batch batch = cmd->state.pending_draw_states;
+      cmd->state.pending_draw_states.count = 0;
 
       if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
          tu_draw_state_batch_add(&batch, TU_DRAW_STATE_CONST, cmd->state.shader_const);
