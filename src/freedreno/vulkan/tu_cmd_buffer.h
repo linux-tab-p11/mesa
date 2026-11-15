@@ -347,6 +347,14 @@ struct tu_render_pass_state
 
    /* Track whether conditional predicate for COND_REG_EXEC is changed in draw_cs */
    bool draw_cs_writes_to_cond_pred;
+   /* draw_cs has commands after a draw that must run in every bin even when
+    * no visible draw is left: no early return from it (CP_SKIP_IB2_ENABLE).
+    */
+   bool ib2_skip_unsafe;
+   /* Value of the CP_SKIP_IB2_ENABLE_LOCAL emitted before the first draw,
+    * set by tu_cmd_render() (A6XX)
+    */
+   uint32_t *ib2_skip_local;
 
    /* Track whether there has been a pipeline barrier in the subpass with an
     * INPUT_ATTACHMENT_READ destination access.

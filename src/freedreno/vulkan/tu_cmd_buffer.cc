@@ -3750,6 +3750,8 @@ tu7_emit_concurrent_binning_gmem(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    return true;
 }
 
+static bool tu_ib2_skip_allowed(const struct tu_cmd_buffer *cmd);
+
 template <chip CHIP>
 static void
 tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
@@ -3845,7 +3847,11 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
        * With bins in bands it is not enabled either: it has not been tested
        * together with the visibility pass of each band.
        */
-      if (pass->allow_ib2_skipping && !tu_vsc_banded(vsc)) {
+      if (tu_ib2_skip_allowed(cmd)) {
+         /* LOCAL is enabled inside draw_cs, see tu6_render_tile() */
+         tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+         tu_cs_emit(cs, 0x1);
+      } else if (pass->allow_ib2_skipping && !tu_vsc_banded(vsc)) {
          tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
          tu_cs_emit(cs, 0x1);
          tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_LOCAL, 1);
@@ -4007,6 +4013,14 @@ tu6_emit_band_binning(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    /* The autotune times the binning pass of the first band only */
    tu6_emit_binning_pass<CHIP>(cmd, cs, NULL, false, NULL);
 
+   /* The visibility pass disabled IB2 skipping, enable it again for the bins
+    * of this band (see tu6_render_tile()).
+    */
+   if (tu_ib2_skip_allowed(cmd)) {
+      tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+      tu_cs_emit(cs, 0x1);
+   }
+
 
 
    /* Upload the visibility of the band, restored on skipsaverestore
@@ -4018,6 +4032,25 @@ tu6_emit_band_binning(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu_cs_emit_qw(cs, global_iova(cmd, vsc_state));
 
    tu_cs_sanity_check(cs);
+}
+
+/* Whether the bins can return early from draw_cs once no visible draw is
+ * left (A6XX only, not tried on A7XX).
+ */
+static bool
+tu_ib2_skip_allowed(const struct tu_cmd_buffer *cmd)
+{
+   const struct tu_render_pass_state *rp = &cmd->state.rp;
+   return cmd->device->physical_device->info->chip == 6 &&
+          rp->ib2_skip_local &&
+          cmd->state.pass->allow_ib2_skipping &&
+          cmd->state.pass->subpass_count == 1 &&
+          cmd->state.suspend_resume == SR_NONE &&
+          !rp->ib2_skip_unsafe && !rp->xfb_used &&
+          !rp->has_prim_generated_query_in_rp &&
+          !rp->has_vtx_stats_query_in_rp &&
+          !rp->has_zpass_done_sample_count_write_in_rp &&
+          !rp->draw_cs_writes_to_cond_pred;
 }
 
 template <chip CHIP>
@@ -4042,6 +4075,13 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    if (cmd->state.prim_generated_query_running_before_rp)
       tu_emit_event_write<CHIP>(cmd, cs, FD_STOP_PRIMITIVE_CTRS);
 
+   /* With IB2 skipping the bin returns early from draw_cs once its last
+    * visible draw is done, instead of the CP reading the commands of all
+    * the remaining draws (about as much as the draws themselves cost on
+    * the A610 with hundreds of bins). It is enabled inside draw_cs before
+    * the first draw and disabled below, before the stores.
+    */
+   const bool ib2_skip = tu_ib2_skip_allowed(cmd);
    tu_cs_emit_call(cs, &cmd->draw_cs);
 
    if (cmd->state.prim_generated_query_running_before_rp)
@@ -4065,8 +4105,13 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
        * pass -- tile_store_cs is for stores that can't be skipped based on
        * visibility.
        */
-      tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
-      tu_cs_emit(cs, 0x0);
+      if (ib2_skip) {
+         tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_LOCAL, 1);
+         tu_cs_emit(cs, 0x0);
+      } else {
+         tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
+         tu_cs_emit(cs, 0x0);
+      }
    }
 
    tu_cs_emit_call(cs, &cmd->tile_store_cs);
@@ -4460,6 +4505,9 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
       tu6_lazy_emit_tessfactor_addr<CHIP>(cmd_buffer);
 
    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
+
+   if (cmd_buffer->state.rp.ib2_skip_local)
+      *cmd_buffer->state.rp.ib2_skip_local = tu_ib2_skip_allowed(cmd_buffer);
 
    tu_autotune::rp_ctx_t rp_ctx = NULL;
    if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
@@ -6733,6 +6781,9 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
 
    assert(commandBufferCount > 0);
 
+   if (cmd->state.pass)
+      cmd->state.rp.ib2_skip_unsafe = true;
+
    /* Emit any pending flushes. */
    if (cmd->state.pass) {
       tu_clean_all_pending(&cmd->state.renderpass_cache);
@@ -8917,6 +8968,17 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       cmd->state.last_draw_indexed = indexed;
       BITSET_SET(cmd->vk.dynamic_graphics_state.dirty,
                  MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   }
+
+   /* IB2 skipping (see tu6_render_tile()) starts here, after the loads and
+    * clears at the start of draw_cs: the value is set by tu_cmd_render().
+    */
+   if (CHIP == A6XX && !rp->drawcall_count && cmd->state.pass &&
+       cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       cmd->state.pass->allow_ib2_skipping) {
+      tu_cs_emit_pkt7(cs, CP_SKIP_IB2_ENABLE_LOCAL, 1);
+      rp->ib2_skip_local = cs->cur;
+      tu_cs_emit(cs, 0x0);
    }
 
    /* Fill draw stats for autotuner */
