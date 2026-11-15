@@ -956,6 +956,24 @@ emit_common_fini(fd_cs &cs, struct fd_batch *batch)
    fd6_fence_write<CHIP>(cs, result->fence, results_ptr(at, fence));
 }
 
+/* Whether each tile can leave the draw ring once its last visible draw is
+ * done, instead of the CP reading the commands of all the draws that are
+ * left: with the tens to hundreds of tiles of the small GMEM of the low end
+ * a6xx that is a good part of the frame. Only when the draw ring holds
+ * nothing but draws, and there is a single one.
+ */
+template <chip CHIP>
+static bool
+ib2_skip_per_tile(struct fd_batch *batch)
+{
+   /* Not with the bins in bands: not tried together with their binning
+    * passes (turnip does not either).
+    */
+   return CHIP == A6XX && use_hw_binning(batch) && !batch->ib2_skip_unsafe &&
+          (batch->gmem_state->num_bands == 1) &&
+          list_is_singular(&batch->subpasses);
+}
+
 /*
  * Emit conditional CP_INDIRECT_BRANCH based on VSC_CHANNEL_VISIBILITY[p],
  * ie. the IB is skipped for tiles that have no visible geometry.
@@ -1420,9 +1438,13 @@ fd6_emit_tile_init(struct fd_batch *batch) assert_dt
    fd_pkt7(cs, CP_SKIP_IB2_ENABLE_GLOBAL, 1)
       .add(0x0);
 
-   /* blob controls "local" in IB2, but I think that is not required */
+   /* blob controls "local" in IB2, but I think that is not required.
+    * With ib2_skip_per_tile() it is enabled right before the draws of each
+    * tile, see fd6_emit_tile(): the clears and restores of a tile without
+    * visible draws must not be skipped.
+    */
    fd_pkt7(cs, CP_SKIP_IB2_ENABLE_LOCAL, 1)
-      .add(0x1);
+      .add(ib2_skip_per_tile<CHIP>(batch) ? 0x0 : 0x1);
 
    fd6_emit_gmem_cache_cntl<CHIP>(cs, screen, true);
 
@@ -2238,6 +2260,12 @@ fd6_emit_tile(struct fd_batch *batch, const struct fd_tile *tile)
       }
 
       emit_lrz<CHIP>(cs, batch, subpass);
+
+      if (ib2_skip_per_tile<CHIP>(batch)) {
+         /* Disabled again before the resolve, in fd6_emit_tile_gmem2mem() */
+         fd_pkt7(cs, CP_SKIP_IB2_ENABLE_LOCAL, 1)
+            .add(0x1);
+      }
 
       fd6_emit_ib<CHIP>(cs, subpass->draw);
    }

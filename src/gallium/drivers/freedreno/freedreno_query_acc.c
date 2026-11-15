@@ -60,6 +60,7 @@ fd_acc_query_pause(struct fd_acc_query *aq) assert_dt
       return;
 
    fd_batch_needs_flush(aq->batch);
+   aq->batch->ib2_skip_unsafe = true;
    p->pause(aq, aq->batch);
    aq->batch = NULL;
 }
@@ -75,6 +76,7 @@ fd_acc_query_resume(struct fd_acc_query *aq, struct fd_batch *batch) assert_dt
 
    aq->batch = batch;
    fd_batch_needs_flush(aq->batch);
+   aq->batch->ib2_skip_unsafe = true;
    p->resume(aq, aq->batch);
 }
 
@@ -210,6 +212,8 @@ fd_acc_get_query_result_resource(struct fd_context *ctx, struct fd_query *q,
       /* Mark the query as not-ready in the draw ring: */
       struct fd_ringbuffer *ring = batch->draw;
       bool is_64b = result_type >= PIPE_QUERY_TYPE_I64;
+
+      batch->ib2_skip_unsafe = true;
 
       OUT_PKT7(ring, CP_MEM_WRITE, is_64b ? 4 : 3);
       OUT_RELOC(ring, dst->bo, offset, 0, 0);
