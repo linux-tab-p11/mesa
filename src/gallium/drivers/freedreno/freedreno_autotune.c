@@ -197,14 +197,12 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
    if (batch->gmem_reason & ~batch->ctx->screen->gmem_reason_mask)
       return fallback_use_bypass(batch);
 
-   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
-      /* If ms-rtt is involved, force GMEM, as we don't currently
-       * implement a temporary render target that we can MSAA resolve
-       * from
-       */
-      if (pfb->cbufs[i].texture && pfb->cbufs[i].nr_samples)
-         return fallback_use_bypass(batch);
-   }
+   /* With ms-rtt, sysmem renders to a temporary multisampled target that
+    * cannot be loaded with the previous contents, see
+    * fd_batch_msrtt_sysmem_ok():
+    */
+   if (fd_batch_msrtt(batch) && !fd_batch_msrtt_sysmem_ok(batch))
+      return false;
 
    struct fd_batch_history *history = get_history(at, batch);
    if (!history)

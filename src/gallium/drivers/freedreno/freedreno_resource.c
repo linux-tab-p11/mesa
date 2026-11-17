@@ -1057,6 +1057,7 @@ fd_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *prsc)
       fd_bo_del(rsc->bo);
    if (rsc->lrz)
       fd_bo_del(rsc->lrz);
+   pipe_resource_reference(&rsc->msrtt, NULL);
    if (rsc->scanout)
       renderonly_scanout_destroy(rsc->scanout, fd_screen(pscreen)->ro);
 
