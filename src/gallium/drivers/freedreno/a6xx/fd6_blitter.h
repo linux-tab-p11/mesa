@@ -38,5 +38,9 @@ template <chip CHIP>
 void fd6_resolve_tile(struct fd_batch *batch, fd_cs &cs, uint32_t base,
                       uint32_t uv_base, struct pipe_surface *psurf,
                       BITMASK_ENUM(fd_buffer_mask) buffers) assert_dt;
+template <chip CHIP>
+void fd6_resolve_sysmem(struct fd_batch *batch, fd_cs &cs,
+                        struct pipe_resource *src,
+                        struct pipe_surface *psurf) assert_dt;
 
 #endif /* FD6_BLIT_H_ */

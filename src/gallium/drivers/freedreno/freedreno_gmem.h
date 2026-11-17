@@ -82,6 +82,8 @@ struct fd_gmem_cache {
 struct fd_batch;
 
 void fd_gmem_render_tiles(struct fd_batch *batch) assert_dt;
+bool fd_batch_msrtt(struct fd_batch *batch);
+bool fd_batch_msrtt_sysmem_ok(struct fd_batch *batch);
 unsigned fd_gmem_estimate_bins_per_pipe(struct fd_batch *batch);
 unsigned fd_gmem_estimate_bins(struct fd_batch *batch, bool *unbinned);
 

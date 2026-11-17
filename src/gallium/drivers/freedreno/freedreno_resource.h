@@ -149,6 +149,12 @@ struct fd_resource {
    bool lrz_valid : 1;
    enum fd_lrz_direction lrz_direction : 2;
    struct fd_bo *lrz;
+
+   /* Multisampled resource standing in for this one when it is rendered
+    * with EXT_multisampled_render_to_texture in sysmem, resolved into it
+    * at the end of the pass.  Created on first use.
+    */
+   struct pipe_resource *msrtt;
 };
 
 struct fd_memory_object {

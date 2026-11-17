@@ -828,6 +828,65 @@ flush_ring(struct fd_batch *batch)
    }
 }
 
+static bool
+surface_msrtt(const struct pipe_surface *psurf)
+{
+   return psurf->texture && psurf->nr_samples &&
+          (psurf->nr_samples != psurf->texture->nr_samples);
+}
+
+/* Does the batch render with EXT_multisampled_render_to_texture? */
+bool
+fd_batch_msrtt(struct fd_batch *batch)
+{
+   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+
+   for (unsigned i = 0; i < pfb->nr_cbufs; i++)
+      if (surface_msrtt(&pfb->cbufs[i]))
+         return true;
+
+   return surface_msrtt(&pfb->zsbuf);
+}
+
+/* Can the batch render its EXT_multisampled_render_to_texture color buffers
+ * in sysmem?  There they get a temporary multisampled resource that is
+ * resolved into them at the end of the pass, but nothing loads their previous
+ * contents into it, so they must not need a restore.
+ */
+bool
+fd_batch_msrtt_sysmem_ok(struct fd_batch *batch)
+{
+   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+
+   if (!is_a6xx(batch->ctx->screen))
+      return false;
+
+   if (surface_msrtt(&pfb->zsbuf))
+      return false;
+
+   if (batch->fb_read_patches.size)
+      return false;
+
+   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+      const struct pipe_surface *psurf = &pfb->cbufs[i];
+
+      if (!surface_msrtt(psurf))
+         continue;
+
+      if (batch->restore & (PIPE_CLEAR_COLOR0 << i))
+         return false;
+
+      if (psurf->first_layer != psurf->last_layer)
+         return false;
+
+      /* The 2D engine averages the samples: */
+      if (util_format_is_pure_integer(psurf->format))
+         return false;
+   }
+
+   return true;
+}
+
 void
 fd_gmem_render_tiles(struct fd_batch *batch)
 {
