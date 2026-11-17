@@ -1392,6 +1392,41 @@ fd6_resolve_tile(struct fd_batch *batch, fd_cs &cs, uint32_t base,
 }
 FD_GENX(fd6_resolve_tile);
 
+/* Resolves the multisampled resource that stood in for an
+ * EXT_multisampled_render_to_texture surface in a sysmem pass into the
+ * surface, averaging the samples with the 2D engine.
+ */
+template <chip CHIP>
+void
+fd6_resolve_sysmem(struct fd_batch *batch, fd_cs &cs, struct pipe_resource *src,
+                   struct pipe_surface *psurf)
+{
+   struct pipe_blit_info info = {};
+   unsigned width = pipe_surface_width(psurf);
+   unsigned height = pipe_surface_height(psurf);
+
+   info.src.resource = src;
+   info.src.format = psurf->format;
+   u_box_2d(0, 0, width, height, &info.src.box);
+   info.dst.resource = psurf->texture;
+   info.dst.level = psurf->level;
+   info.dst.format = psurf->format;
+   u_box_3d(0, 0, psurf->first_layer, width, height, 1, &info.dst.box);
+   info.mask = PIPE_MASK_RGBA;
+   info.filter = PIPE_TEX_FILTER_NEAREST;
+
+   /* The samples were written through the CCU, the 2D engine reads them
+    * through the texture cache:
+    */
+   fd6_emit_flushes<CHIP>(batch->ctx, cs,
+                          FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE |
+                          FD6_WAIT_FOR_IDLE);
+
+   emit_setup<CHIP>(batch->ctx, cs);
+   emit_blit_texture<CHIP>(batch->ctx, cs, &info);
+}
+FD_GENX(fd6_resolve_sysmem);
+
 template <chip CHIP>
 static bool
 handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)

@@ -2324,13 +2324,132 @@ fd6_emit_tile_fini(struct fd_batch *batch)
    }
 }
 
+/* In sysmem, EXT_multisampled_render_to_texture color buffers are rendered
+ * to a temporary multisampled resource kept on their texture, and resolved
+ * into it at the end of the pass, see fd_batch_msrtt_sysmem_ok().
+ */
+static bool
+use_msrtt_resources(struct fd_batch *batch)
+{
+   return !batch->nondraw && fd_batch_msrtt(batch) &&
+          fd_batch_msrtt_sysmem_ok(batch);
+}
+
+static struct pipe_resource *
+get_msrtt_resource(struct pipe_surface *psurf)
+{
+   struct fd_resource *rsc = fd_resource(psurf->texture);
+   unsigned width = pipe_surface_width(psurf);
+   unsigned height = pipe_surface_height(psurf);
+
+   simple_mtx_lock(&rsc->lock);
+
+   struct pipe_resource *ms = rsc->msrtt;
+   if (!ms || ms->width0 != width || ms->height0 != height ||
+       ms->nr_samples != psurf->nr_samples || ms->format != psurf->format) {
+      struct pipe_screen *pscreen = psurf->texture->screen;
+      struct pipe_resource tmpl;
+
+      memset(&tmpl, 0, sizeof(tmpl));
+      tmpl.target = PIPE_TEXTURE_2D;
+      tmpl.format = psurf->format;
+      tmpl.width0 = width;
+      tmpl.height0 = height;
+      tmpl.depth0 = 1;
+      tmpl.array_size = 1;
+      tmpl.nr_samples = psurf->nr_samples;
+      tmpl.nr_storage_samples = psurf->nr_samples;
+      tmpl.bind = PIPE_BIND_RENDER_TARGET;
+
+      pipe_resource_reference(&rsc->msrtt, NULL);
+      rsc->msrtt = ms = pscreen->resource_create(pscreen, &tmpl);
+   }
+
+   simple_mtx_unlock(&rsc->lock);
+
+   return ms;
+}
+
+/* Allocates the multisampled resources of the batch, before the prologue
+ * is emitted since that is where their UBWC flags get cleared.
+ */
+static void
+prepare_msrtt_resources(struct fd_batch *batch) assert_dt
+{
+   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+
+   if (!use_msrtt_resources(batch))
+      return;
+
+   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+      if (!pfb->cbufs[i].texture || !needs_resolve(&pfb->cbufs[i]))
+         continue;
+
+      struct pipe_resource *ms = get_msrtt_resource(&pfb->cbufs[i]);
+      if (ms)
+         fd_batch_write_prep(batch, fd_resource(ms));
+   }
+}
+
+/* The framebuffer as the sysmem pass renders it: */
+static void
+sysmem_framebuffer(struct fd_batch *batch, struct pipe_framebuffer_state *pfb)
+{
+   *pfb = batch->framebuffer;
+
+   if (!use_msrtt_resources(batch))
+      return;
+
+   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+      struct pipe_surface *psurf = &pfb->cbufs[i];
+
+      if (!psurf->texture || !needs_resolve(psurf))
+         continue;
+
+      struct pipe_resource *ms = fd_resource(psurf->texture)->msrtt;
+      if (!ms)
+         continue;
+
+      psurf->texture = ms;
+      psurf->nr_samples = 0;
+      psurf->level = 0;
+      psurf->first_layer = 0;
+      psurf->last_layer = 0;
+   }
+}
+
 template <chip CHIP>
 static void
-emit_sysmem_clears(fd_cs &cs, struct fd_batch *batch, struct fd_batch_subpass *subpass)
+emit_msrtt_resolves(fd_cs &cs, struct fd_batch *batch) assert_dt
+{
+   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+
+   if (!use_msrtt_resources(batch))
+      return;
+
+   for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+      struct pipe_surface *psurf = &pfb->cbufs[i];
+
+      if (!psurf->texture || !needs_resolve(psurf))
+         continue;
+
+      if (!(batch->resolve & (PIPE_CLEAR_COLOR0 << i)))
+         continue;
+
+      struct pipe_resource *ms = fd_resource(psurf->texture)->msrtt;
+      if (ms)
+         fd6_resolve_sysmem<CHIP>(batch, cs, ms, psurf);
+   }
+}
+
+template <chip CHIP>
+static void
+emit_sysmem_clears(fd_cs &cs, struct fd_batch *batch,
+                   struct pipe_framebuffer_state *pfb,
+                   struct fd_batch_subpass *subpass)
    assert_dt
 {
    struct fd_context *ctx = batch->ctx;
-   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
 
    uint32_t buffers = subpass->fast_cleared;
 
@@ -2430,6 +2549,8 @@ fd6_emit_sysmem_prep(struct fd_batch *batch) assert_dt
 {
    fd_cs cs(batch->gmem);
 
+   prepare_msrtt_resources(batch);
+
    emit_lrz_clears<CHIP>(batch);
 
    fd6_emit_restore<CHIP>(cs, batch);
@@ -2452,7 +2573,9 @@ fd6_emit_sysmem_prep(struct fd_batch *batch) assert_dt
 
    fd6_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
 
-   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+   struct pipe_framebuffer_state fb;
+   sysmem_framebuffer(batch, &fb);
+   struct pipe_framebuffer_state *pfb = &fb;
 
    if (pfb->width > 0 && pfb->height > 0)
       set_scissor<CHIP>(cs, 0, 0, pfb->width - 1, pfb->height - 1);
@@ -2536,6 +2659,10 @@ fd6_emit_sysmem(struct fd_batch *batch)
       fd7_emit_static_binning_regs<CHIP>(cs, false);
    }
 
+   struct pipe_framebuffer_state fb;
+   sysmem_framebuffer(batch, &fb);
+   struct pipe_framebuffer_state *pfb = &fb;
+
    foreach_subpass (subpass, batch) {
       if (subpass->fast_cleared) {
          unsigned flushes = FD6_INVALIDATE_CCHE | FD6_WAIT_FOR_IDLE;
@@ -2545,12 +2672,11 @@ fd6_emit_sysmem(struct fd_batch *batch)
             flushes |= FD6_INVALIDATE_CCU_DEPTH;
 
          fd6_emit_flushes<CHIP>(batch->ctx, cs, flushes);
-         emit_sysmem_clears<CHIP>(cs, batch, subpass);
+         emit_sysmem_clears<CHIP>(cs, batch, pfb, subpass);
          fd6_emit_flushes<CHIP>(batch->ctx, cs, flushes);
          fd6_set_render_mode<CHIP>(cs, {RM6_DIRECT_RENDER});
       }
 
-      struct pipe_framebuffer_state *pfb = &batch->framebuffer;
       update_render_cntl<CHIP>(cs, screen, pfb, false);
 
       emit_lrz<CHIP>(cs, batch, subpass);
@@ -2564,6 +2690,8 @@ static void
 fd6_emit_sysmem_fini(struct fd_batch *batch) assert_dt
 {
    fd_cs cs(batch->gmem);
+
+   emit_msrtt_resolves<CHIP>(cs, batch);
 
    batch->barrier |= FD6_FLUSH_CCU_COLOR |
                      FD6_INVALIDATE_CCU_COLOR |
